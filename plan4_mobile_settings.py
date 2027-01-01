@@ -128,7 +128,11 @@ VALID_MOBILE_SETTINGS_VIEWS: tuple[str, ...] = (
     "safety",
 )
 
-_ALL_MOBILE_SETTINGS_VIEWS: tuple[str, ...] = VALID_MOBILE_SETTINGS_VIEWS + ("push",)
+_ALL_MOBILE_SETTINGS_VIEWS: tuple[str, ...] = VALID_MOBILE_SETTINGS_VIEWS + (
+    "push",
+    "pretool_diag",
+    "pretool_off_confirm",
+)
 
 MOBILE_MODEL_CHOICES: tuple[tuple[str, str], ...] = (
     ("default", "客户端默认"),
@@ -239,6 +243,8 @@ _VIEW_TOAST_LABELS: MappingProxyType[str, str] = MappingProxyType(
         "display": "已打开推送与显示",
         "safety": "已打开安全与开关",
         "push": "已打开推送模式",
+        "pretool_diag": "已刷新高危审批诊断",
+        "pretool_off_confirm": "请确认关闭高危审批",
     }
 )
 
@@ -1205,6 +1211,77 @@ def classify_pretool_status(
     )
 
 
+def _describe_pretool_diagnostic(
+    cfg: dict[str, Any],
+    hook_status: dict[str, Any] | None = None,
+    *,
+    sync_error: str = "",
+    hook_sync_error: str = "",
+) -> str:
+    """Return a concise, path-free diagnostic summary for PreToolUse Hook status."""
+    enabled = _as_bool(_get_setting(cfg, "pretool_approval_enabled"), default=False)
+    err_str = str(sync_error or hook_sync_error or "").strip()
+    hk = hook_status if isinstance(hook_status, dict) else {}
+
+    if not enabled:
+        if err_str:
+            return "清理Hook失败，请电脑端修复"
+        if (
+            isinstance(hook_status, dict)
+            and bool(hook_status.get("has_pretool"))
+            and hook_status.get("raw_enabled", True) is not False
+        ):
+            return "Hook仍有残留，建议电脑端同步"
+        return "当前未开启，无需同步 Hook"
+
+    if hook_status is None and not err_str:
+        return "已开启（暂未读取Hook明细）"
+
+    detail_text = str(hk.get("detail") or "")
+    if "解析异常" in detail_text:
+        return "全局Hook配置解析异常"
+    if err_str:
+        return "Hook同步或检查失败，需修复"
+    if not hk.get("installed"):
+        return "未安装全局 Hook"
+
+    raw_disabled = (hk.get("raw_enabled") is False) or (
+        "raw_enabled" not in hk and hk.get("enabled") is False and bool(hk.get("has_pretool"))
+    )
+    if raw_disabled:
+        return "全局 Hook 处于禁用状态"
+    if not hk.get("has_pretool"):
+        return "缺少 PreToolUse 钩子项"
+
+    hooks_map = hk.get("hooks")
+    pt_info = hooks_map.get("PreToolUse") if isinstance(hooks_map, dict) else None
+    if isinstance(pt_info, dict):
+        mismatch_parts: list[str] = []
+        if pt_info.get("command_matches") is False:
+            mismatch_parts.append("命令")
+        if pt_info.get("matcher_matches") is False:
+            mismatch_parts.append("匹配规则")
+        if pt_info.get("timeout_ok") is False:
+            mismatch_parts.append("超时")
+        if mismatch_parts:
+            return clamp_text(
+                f"PreToolUse{'/'.join(mismatch_parts)}不匹配",
+                MAX_HITEM_VALUE_CHARS,
+            )
+
+    return "全局 Hook 正常，已接入审批"
+
+
+def _with_pretool_scope_note(text: str) -> str:
+    """Append global scope reminder to PreToolUse toast/status notes safely within limits."""
+    clean = str(text or "").strip()
+    if not clean:
+        return "影响所有项目"
+    if "影响所有项目" in clean:
+        return clamp_text(clean, MAX_DESC_CHARS)
+    return clamp_text(f"{clean}（影响所有项目）", MAX_DESC_CHARS)
+
+
 def _digest_mode_updates(base_cfg: dict[str, Any], next_val: str) -> dict[str, Any]:
     updates: dict[str, Any] = {"reply_digest_mode": next_val}
     try:
@@ -1595,55 +1672,211 @@ def build_mobile_settings_card(
             },
         ]
 
-    else:  # norm_view == "safety"
-        title = "安全与开关设置"
-        desc = clean_note or "管理隐私脱敏、离开策略与审批开关"
-        sub_title = "高危审批依赖全局 Hook（离线按默认策略兜底）；凭据与白名单仅支持电脑端修改"
-        priv_on = state["privacy_mode"]
-        away_on = state["push_only_when_away"]
+    elif norm_view == "pretool_diag":
         pretool_on = state["pretool_approval_enabled"]
-        prog_on = state["wecom_bot_stream_progress_enabled"]
-        next_inbound = "stage" if state["inbound_media_mode"] == "save_only" else "save_only"
-        pt_style = 1 if pt_status["state"] == "active" else (3 if pt_status["state"] == "needs_pc_fix" else 2)
+        pt_state = pt_status["state"]
+        is_pending_fix = pt_state in ("saved_inactive", "needs_pc_fix")
+        diag_summary = _describe_pretool_diagnostic(
+            cfg, hook_status=hook_status, hook_sync_error=hook_sync_error
+        )
+        if is_pending_fix:
+            title = "高危审批已保存，尚未生效"
+            desc = clean_note or "需在电脑同步 Hook，影响所有项目"
+            sub_title = "手机已保存开启状态，但全局 Hook 未就绪；请先在电脑端同步 Hook 后点击「重新检查」"
+            pt_live_label = "已保存，尚未生效"
+            repair_step = "在电脑端打开推送助手→重新勾选/同步 Hook"
+        elif pt_state == "active":
+            title = "高危审批诊断"
+            desc = clean_note or "全局生效，影响所有项目"
+            sub_title = "全局高危操作审批运行正常，所有项目的高危命令均需手机确认（助手离线按默认策略兜底）"
+            pt_live_label = "生效中"
+            repair_step = "当前正常，无需修复"
+        else:
+            title = "高危审批诊断"
+            desc = clean_note or "全局生效，影响所有项目"
+            sub_title = "当前未启用高危审批；开启后全局生效，影响所有项目与机器人"
+            pt_live_label = "已关闭"
+            repair_step = "在电脑端打开推送助手→重新勾选/同步 Hook"
+
         hitems = [
-            ("隐私模式", "已开启（隐藏详情）" if priv_on else "已关闭"),
-            ("离开才推", "已开启" if away_on else "已关闭"),
-            ("高危审批", pt_status["hitem"]),
-            ("收图模式", inbound_desc),
-            ("实时进度", "已开启" if prog_on else "已关闭"),
+            ("高危审批", pt_live_label),
+            ("作用范围", "影响所有项目"),
+            ("诊断结果", clamp_text(diag_summary, MAX_HITEM_VALUE_CHARS)),
+            ("修复步骤", clamp_text(repair_step, MAX_HITEM_VALUE_CHARS)),
         ]
         buttons = [
             {
-                "text": clamp_button_text(f"隐私模式:{'开' if priv_on else '关'}", MAX_BUTTON_TEXT_CHARS),
-                "style": 1 if priv_on else 2,
-                "key": encode_card_action("cfg", f"set:privacy:{'off' if priv_on else 'on'}"),
-            },
-            {
-                "text": clamp_button_text(f"离开才推:{'开' if away_on else '关'}", MAX_BUTTON_TEXT_CHARS),
-                "style": 1 if away_on else 2,
-                "key": encode_card_action("cfg", f"set:away:{'off' if away_on else 'on'}"),
-            },
-            {
-                "text": clamp_button_text(pt_status["btn_text"], MAX_BUTTON_TEXT_CHARS),
-                "style": pt_style,
-                "key": encode_card_action("cfg", f"set:pretool:{'off' if pretool_on else 'on'}"),
-            },
-            {
-                "text": clamp_button_text(f"收图:{inbound_short}", MAX_BUTTON_TEXT_CHARS),
-                "style": 2,
-                "key": encode_card_action("cfg", f"set:inbound_mode:{next_inbound}"),
-            },
-            {
-                "text": clamp_button_text(f"实时进度:{'开' if prog_on else '关'}", MAX_BUTTON_TEXT_CHARS),
-                "style": 1 if prog_on else 2,
-                "key": encode_card_action("cfg", f"set:progress:{'off' if prog_on else 'on'}"),
-            },
-            {
-                "text": clamp_button_text("返回设置", MAX_BUTTON_TEXT_CHARS),
-                "style": 2,
-                "key": encode_card_action("cfg", "view:main"),
+                "text": clamp_button_text("重新检查", MAX_BUTTON_TEXT_CHARS),
+                "style": 1,
+                "key": encode_card_action("cfg", "view:pretool_diag"),
             },
         ]
+        if pretool_on:
+            buttons.append(
+                {
+                    "text": clamp_button_text("关闭高危审批", MAX_BUTTON_TEXT_CHARS),
+                    "style": 3,
+                    "key": encode_card_action("cfg", "view:pretool_off_confirm"),
+                }
+            )
+        else:
+            buttons.append(
+                {
+                    "text": clamp_button_text("开启高危审批", MAX_BUTTON_TEXT_CHARS),
+                    "style": 1,
+                    "key": encode_card_action("cfg", "set:pretool:on"),
+                }
+            )
+        buttons.append(
+            {
+                "text": clamp_button_text("返回安全设置", MAX_BUTTON_TEXT_CHARS),
+                "style": 2,
+                "key": encode_card_action("cfg", "view:safety"),
+            }
+        )
+
+    elif norm_view == "pretool_off_confirm":
+        pt_state = pt_status["state"]
+        title = "确认关闭高危审批？"
+        desc = clean_note or "关闭后全局生效，影响所有项目与机器人"
+        sub_title = "关闭后将不再拦截高危命令与工具调用；若仅需修复 Hook 请取消并返回查看修复步骤"
+        if pt_state in ("saved_inactive", "needs_pc_fix"):
+            cur_pt_label = "已保存，尚未生效"
+        elif pt_state == "active":
+            cur_pt_label = "生效中（全局高危审批）"
+        else:
+            cur_pt_label = "已关闭"
+        hitems = [
+            ("当前状态", cur_pt_label),
+            ("影响范围", "所有项目（关闭后高危操作不再远程确认）"),
+        ]
+        buttons = [
+            {
+                "text": clamp_button_text("确认关闭审批", MAX_BUTTON_TEXT_CHARS),
+                "style": 3,
+                "key": encode_card_action("cfg", "set:pretool:off"),
+            },
+            {
+                "text": clamp_button_text("取消返回", MAX_BUTTON_TEXT_CHARS),
+                "style": 2,
+                "key": encode_card_action("cfg", "view:safety"),
+            },
+        ]
+
+    else:  # norm_view == "safety"
+        priv_on = state["privacy_mode"]
+        away_on = state["push_only_when_away"]
+        prog_on = state["wecom_bot_stream_progress_enabled"]
+        next_inbound = "stage" if state["inbound_media_mode"] == "save_only" else "save_only"
+        pt_state = pt_status["state"]
+        is_pending_fix = pt_state in ("saved_inactive", "needs_pc_fix")
+
+        title = "安全与开关设置"
+        if is_pending_fix:
+            desc = clean_note or "高危审批尚未生效，需在电脑同步 Hook，影响所有项目"
+            sub_title = "高危审批已保存但尚未生效：需在电脑同步 Hook，影响所有项目；点击状态按钮查看修复步骤"
+        else:
+            desc = clean_note or "管理隐私脱敏、离开策略与审批开关"
+            sub_title = "高危审批全局生效，影响所有项目（离线按默认策略兜底）；凭据与白名单仅支持电脑端修改"
+
+        privacy_btn = {
+            "text": clamp_button_text("关闭隐私" if priv_on else "开启隐私", MAX_BUTTON_TEXT_CHARS),
+            "style": 1 if priv_on else 2,
+            "key": encode_card_action("cfg", f"set:privacy:{'off' if priv_on else 'on'}"),
+        }
+        away_btn = {
+            "text": clamp_button_text("关闭离开推" if away_on else "开启离开推", MAX_BUTTON_TEXT_CHARS),
+            "style": 1 if away_on else 2,
+            "key": encode_card_action("cfg", f"set:away:{'off' if away_on else 'on'}"),
+        }
+        inbound_btn = {
+            "text": clamp_button_text(
+                "收图切直存" if next_inbound == "save_only" else "收图切暂存",
+                MAX_BUTTON_TEXT_CHARS,
+            ),
+            "style": 2,
+            "key": encode_card_action("cfg", f"set:inbound_mode:{next_inbound}"),
+        }
+        progress_btn = {
+            "text": clamp_button_text("关闭实时进度" if prog_on else "开启实时进度", MAX_BUTTON_TEXT_CHARS),
+            "style": 1 if prog_on else 2,
+            "key": encode_card_action("cfg", f"set:progress:{'off' if prog_on else 'on'}"),
+        }
+        back_btn = {
+            "text": clamp_button_text("返回设置", MAX_BUTTON_TEXT_CHARS),
+            "style": 2,
+            "key": encode_card_action("cfg", "view:main"),
+        }
+
+        if is_pending_fix:
+            hitems = [
+                ("隐私模式", "已开启（隐藏详情）" if priv_on else "已关闭"),
+                ("离开才推", "已开启" if away_on else "已关闭"),
+                ("高危审批", "已保存，尚未生效"),
+                ("审批提示", "需在电脑同步 Hook，影响所有项目"),
+                ("收图模式", inbound_desc),
+                ("实时进度", "已开启" if prog_on else "已关闭"),
+            ]
+            buttons = [
+                {
+                    "text": clamp_button_text(pt_status["btn_text"], MAX_BUTTON_TEXT_CHARS),
+                    "style": 1,
+                    "key": encode_card_action("cfg", "view:pretool_diag"),
+                },
+                {
+                    "text": clamp_button_text("重新检查", MAX_BUTTON_TEXT_CHARS),
+                    "style": 2,
+                    "key": encode_card_action("cfg", "recheck:pretool"),
+                },
+                {
+                    "text": clamp_button_text("关闭高危审批", MAX_BUTTON_TEXT_CHARS),
+                    "style": 3,
+                    "key": encode_card_action("cfg", "view:pretool_off_confirm"),
+                },
+                privacy_btn,
+                away_btn,
+                back_btn,
+            ]
+        elif pt_state == "active":
+            hitems = [
+                ("隐私模式", "已开启（隐藏详情）" if priv_on else "已关闭"),
+                ("离开才推", "已开启" if away_on else "已关闭"),
+                ("高危审批", "生效中（影响所有项目）"),
+                ("收图模式", inbound_desc),
+                ("实时进度", "已开启" if prog_on else "已关闭"),
+            ]
+            buttons = [
+                privacy_btn,
+                away_btn,
+                {
+                    "text": clamp_button_text("关闭高危审批", MAX_BUTTON_TEXT_CHARS),
+                    "style": 1,
+                    "key": encode_card_action("cfg", "view:pretool_off_confirm"),
+                },
+                inbound_btn,
+                progress_btn,
+                back_btn,
+            ]
+        else:  # pt_state == "off"
+            hitems = [
+                ("隐私模式", "已开启（隐藏详情）" if priv_on else "已关闭"),
+                ("离开才推", "已开启" if away_on else "已关闭"),
+                ("高危审批", pt_status["hitem"]),
+                ("收图模式", inbound_desc),
+                ("实时进度", "已开启" if prog_on else "已关闭"),
+            ]
+            buttons = [
+                privacy_btn,
+                away_btn,
+                {
+                    "text": clamp_button_text("开启高危审批", MAX_BUTTON_TEXT_CHARS),
+                    "style": 2,
+                    "key": encode_card_action("cfg", "set:pretool:on"),
+                },
+                inbound_btn,
+                progress_btn,
+                back_btn,
+            ]
 
     return _build_button_card(
         title=clamp_text(title, MAX_TITLE_CHARS),
@@ -1724,7 +1957,8 @@ def apply_mobile_setting_action(
     """Dispatch a `cfg` callback action_arg safely and return `(updated_card, toast_label, updates)`.
 
     Supported `action_arg` formats:
-        - `view:{main|dnd|model|display|safety|push}`
+        - `view:{main|dnd|model|display|safety|push|pretool_diag|pretool_off_confirm}`
+        - `recheck:pretool` (read-only live Hook recheck; returns `safety` if active else `pretool_diag`)
         - `pmode:{global|group|chat|project|bot|conv}:{minimal|standard|detailed|reset}`
         - `dnd:{off|0|cancel|30m|1h|2h|4h|tomorrow|Nm|Nh}`
         - `model:{valid_model_id}`
@@ -1787,16 +2021,70 @@ def apply_mobile_setting_action(
                 scope_ctx=scope_ctx,
             )
         toast = _VIEW_TOAST_LABELS[target_view]
+        status_note_for_view = ""
+        if target_view == "pretool_diag":
+            pt_diag = classify_pretool_status(
+                base_cfg,
+                hook_status=hook_status,
+                hook_sync_error=hook_sync_error,
+            )
+            if pt_diag["state"] == "needs_pc_fix":
+                status_note_for_view = "尚未生效（需修复），需在电脑同步 Hook，影响所有项目"
+            elif pt_diag["state"] == "saved_inactive":
+                status_note_for_view = "尚未生效，需在电脑同步 Hook，影响所有项目"
+            elif pt_diag["state"] == "active":
+                status_note_for_view = "高危审批生效中，全局生效，影响所有项目"
+            else:
+                status_note_for_view = "高危审批已关闭，全局设置，影响所有项目"
+            toast = clamp_text(status_note_for_view, MAX_DESC_CHARS)
         card = build_mobile_settings_card(
             base_cfg,
             view=target_view,
             task_id=task_id,
+            status_note=status_note_for_view,
             now=now,
             hook_status=hook_status,
             hook_sync_error=hook_sync_error,
             scope_ctx=scope_ctx,
         )
         return (card, toast, {})
+
+    if kind == "recheck":
+        if value.lower() != "pretool":
+            return _reject_mobile_action(
+                base_cfg,
+                task_id=task_id,
+                now=now,
+                hook_status=hook_status,
+                hook_sync_error=hook_sync_error,
+                scope_ctx=scope_ctx,
+            )
+        pt_now = classify_pretool_status(
+            base_cfg,
+            hook_status=hook_status,
+            hook_sync_error=hook_sync_error,
+        )
+        if pt_now["state"] == "active":
+            recheck_view = "safety"
+            recheck_toast = "重新检查通过：高危审批生效中（影响所有项目）"
+        elif pt_now["state"] in ("saved_inactive", "needs_pc_fix"):
+            recheck_view = "pretool_diag"
+            recheck_toast = "重新检查：尚未生效，需在电脑同步 Hook，影响所有项目"
+        else:
+            recheck_view = "pretool_diag"
+            recheck_toast = "重新检查：高危审批当前已关闭（影响所有项目）"
+        recheck_toast = clamp_text(recheck_toast, MAX_DESC_CHARS)
+        recheck_card = build_mobile_settings_card(
+            base_cfg,
+            view=recheck_view,
+            task_id=task_id,
+            status_note=recheck_toast,
+            now=now,
+            hook_status=hook_status,
+            hook_sync_error=hook_sync_error,
+            scope_ctx=scope_ctx,
+        )
+        return (recheck_card, recheck_toast, {})
 
     cfg_rc_enabled = _as_bool(_get_setting(base_cfg, "remote_control_enabled"), default=True)
     rc_allowed = cfg_rc_enabled if remote_control_enabled is None else (bool(remote_control_enabled) and cfg_rc_enabled)
@@ -1970,8 +2258,10 @@ def apply_mobile_setting_action(
         current_val = _as_bool(_get_setting(base_cfg, config_key), default=bool(default_val))
         new_val = not current_val
         updates = {config_key: new_val}
-        toast = f"{zh_label}已{'开启' if new_val else '关闭'}"
         touched_pretool = config_key == "pretool_approval_enabled"
+        toast = f"{zh_label}已{'开启' if new_val else '关闭'}"
+        if touched_pretool:
+            toast = _with_pretool_scope_note(toast)
 
     elif kind == "set":
         sub_alias, sub_sep, raw_target = value.partition(":")
@@ -2021,9 +2311,11 @@ def apply_mobile_setting_action(
                         base_cfg, hook_status=hook_status, hook_sync_error=hook_sync_error
                     )
                     if pt_now["state"] != "active":
-                        toast = pt_now["toast"]
+                        toast = _with_pretool_scope_note(pt_now["toast"])
                     else:
-                        toast = f"{zh_label}已是开启（已刷新）"
+                        toast = f"{zh_label}已是开启（影响所有项目）"
+                elif touched_pretool:
+                    toast = f"{zh_label}已是{'开启' if desired else '关闭'}（影响所有项目）"
                 else:
                     toast = f"{zh_label}已是{'开启' if desired else '关闭'}（已刷新）"
                 refreshed_card = build_mobile_settings_card(
@@ -2034,10 +2326,13 @@ def apply_mobile_setting_action(
                     now=now,
                     hook_status=hook_status,
                     hook_sync_error=hook_sync_error,
+                    scope_ctx=scope_ctx,
                 )
                 return (refreshed_card, toast, {})
             updates = {config_key: desired}
             toast = f"{zh_label}已{'开启' if desired else '关闭'}"
+            if touched_pretool:
+                toast = _with_pretool_scope_note(toast)
 
         elif cycle_spec is not None:
             config_key, options, labels, target_view = cycle_spec
@@ -2120,7 +2415,7 @@ def apply_mobile_setting_action(
         pt_after = classify_pretool_status(
             merged_cfg, hook_status=hook_status, hook_sync_error=hook_sync_error
         )
-        toast = pt_after["toast"]
+        toast = _with_pretool_scope_note(pt_after["toast"])
 
     updated_card = build_mobile_settings_card(
         merged_cfg,

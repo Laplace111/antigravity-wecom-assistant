@@ -141,6 +141,7 @@ from wecom_cards import (
     build_running_tasks_card,
     build_status_action_card,
     build_task_progress_card,
+    build_task_result_delivery_card,
     build_undelivered_card,
     build_welcome_card,
     clamp_text,
@@ -168,6 +169,7 @@ except ImportError:
         bot_id: str = "",
         chat_id: str = "",
         kind: str = "",
+        owner_userid: str = "",
     ) -> None:
         tid = str(card_task_id or "").strip()
         if not tid or not isinstance(items_by_idx, dict):
@@ -183,6 +185,7 @@ except ImportError:
                 "bot_id": str(bot_id or "").strip(),
                 "chat_id": str(chat_id or "").strip(),
                 "kind": str(kind or "").strip(),
+                "owner_userid": str(owner_userid or "").strip(),
                 "created_at": time.time(),
             }
             while len(_FALLBACK_FILE_CARD_SNAPSHOTS) > 128:
@@ -200,6 +203,7 @@ except ImportError:
         bot_id: str = "",
         chat_id: str = "",
         kind: str = "",
+        sender_userid: str = "",
         max_age_sec: float = 600.0,
     ) -> tuple[str, dict[str, Any] | None]:
         tid = str(card_task_id or "").strip()
@@ -208,6 +212,7 @@ except ImportError:
         bid = str(bot_id or "").strip()
         chid = str(chat_id or "").strip()
         kd = str(kind or "").strip().lower()
+        suid = str(sender_userid or "").strip()
         if not tid:
             return ("missing", None)
         with _FALLBACK_FILE_CARD_SNAPSHOTS_LOCK:
@@ -242,6 +247,9 @@ except ImportError:
                 return ("mismatch", None)
         elif cid and rec_cid and not (cid == rec_cid or rec_cid.startswith(cid) or cid.startswith(rec_cid)):
             return ("mismatch", None)
+        rec_owner = str(rec_copy.get("owner_userid") or "").strip()
+        if suid and rec_owner and suid.lower() != rec_owner.lower():
+            return ("owner_mismatch", None)
         if max_age_sec > 0 and (time.time() - float(rec_copy.get("created_at") or 0.0)) > float(max_age_sec):
             return ("expired", None)
         return ("ok", rec_copy)
@@ -1653,6 +1661,8 @@ class AgyController:
         self._earlier_pages: list[str] = []
         self._earlier_pages_by_chat: dict[str, list[str]] = {}
         self._earlier_pages_ts: dict[str, float] = {}
+        self._earlier_pages_by_card: dict[str, dict[str, Any]] = {}
+        self._earlier_pages_by_member: dict[str, dict[str, Any]] = {}
         self._pending_file_confirm: dict[str, dict[str, Any]] = {}
         self._pending_file_confirm_by_id: dict[str, dict[str, Any]] = {}
         self._pending_manual_retry: dict[str, dict[str, Any]] = {}
@@ -1667,8 +1677,10 @@ class AgyController:
         self._bg_tasks_view_by_chat: dict[str, dict[str, Any]] = {}
         self._displayed_conv_lists: dict[str, dict[str, Any]] = {}
         self._unread_snapshots: dict[str, dict[str, Any]] = {}
+        self._latest_unread_snapshot_by_user: dict[str, str] = {}
         self._dispatched_media_batches: dict[str, set[str]] = {}
         self._files_view_ctx: dict[str, dict[str, Any]] = {}
+        self._files_list_version_seq: int = 0
         self._file_picker_sessions: dict[str, dict[str, Any]] = {}
         self._file_picker_vote_snapshots: dict[str, dict[str, Any]] = {}
         self._waiting_choice_snapshots: dict[str, dict[str, Any]] = {}
@@ -1972,32 +1984,447 @@ class AgyController:
         raw_chat_key: str = "",
         bot_id: str = "",
         item_ids: list[str] | tuple[str, ...] = (),
+        sender_userid: str = "",
     ) -> None:
         sid = str(snap_id or "").strip()
         if not sid:
             return
         now = time.time()
         clean_ids = [str(x).strip() for x in (item_ids or ()) if str(x or "").strip()]
+        ck_clean = str(chat_key or "").strip()
+        uid_clean = str(sender_userid or "").strip()
+        ukey = self._user_state_key(ck_clean, uid_clean) if ck_clean else ""
         with self._state_lock:
+            evicted: set[str] = set()
             for old_k, old_v in list(self._unread_snapshots.items()):
                 if not isinstance(old_v, dict) or (now - float(old_v.get("created_at") or 0.0)) > 3600.0:
                     self._unread_snapshots.pop(old_k, None)
+                    evicted.add(old_k)
             self._unread_snapshots.pop(sid, None)
             self._unread_snapshots[sid] = {
                 "snap_id": sid,
                 "task_id": str(task_id or "").strip(),
-                "chat_key": str(chat_key or "").strip(),
+                "chat_key": ck_clean,
                 "raw_chat_key": str(raw_chat_key or "").strip(),
                 "bot_id": str(bot_id or "").strip(),
+                "sender_userid": uid_clean,
                 "item_ids": clean_ids,
                 "created_at": now,
             }
+            if ukey:
+                self._latest_unread_snapshot_by_user[ukey] = sid
+            if (not uid_clean) and ck_clean:
+                self._latest_unread_snapshot_by_user[ck_clean] = sid
             while len(self._unread_snapshots) > 64:
                 oldest = min(
                     self._unread_snapshots.keys(),
                     key=lambda k: float(self._unread_snapshots[k].get("created_at") or 0.0),
                 )
                 self._unread_snapshots.pop(oldest, None)
+                evicted.add(oldest)
+            if evicted:
+                for ptr_k, ptr_v in list(self._latest_unread_snapshot_by_user.items()):
+                    if ptr_v in evicted:
+                        self._latest_unread_snapshot_by_user.pop(ptr_k, None)
+
+    def resolve_unread_snapshot_item(
+        self,
+        idx_1based: int,
+        *,
+        chat_key: str,
+        raw_chat_key: str,
+        bot_id: str,
+        sender_userid: str = "",
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        """Resolve a 1-based index in `补发 N` against the user's displayed unread snapshot IDs."""
+        ck = str(chat_key or "").strip()
+        uid = str(sender_userid or "").strip()
+        ukey = self._user_state_key(ck, uid)
+        clean_raw = str(raw_chat_key or self._extract_raw_chat_from_key(ck)).strip()
+        eff_bid = str(bot_id or "").strip()
+        now = time.time()
+
+        snap: dict[str, Any] | None = None
+        with self._state_lock:
+            evicted: set[str] = set()
+            for old_k, old_v in list(self._unread_snapshots.items()):
+                if not isinstance(old_v, dict) or (now - float(old_v.get("created_at") or 0.0)) > 3600.0:
+                    self._unread_snapshots.pop(old_k, None)
+                    evicted.add(old_k)
+            if evicted:
+                for ptr_k, ptr_v in list(self._latest_unread_snapshot_by_user.items()):
+                    if ptr_v in evicted:
+                        self._latest_unread_snapshot_by_user.pop(ptr_k, None)
+            sid = str(self._latest_unread_snapshot_by_user.get(ukey) or "").strip()
+            if (not sid) and ck and ukey == ck:
+                sid = str(self._latest_unread_snapshot_by_user.get(ck) or "").strip()
+            cand = self._unread_snapshots.get(sid) if sid else None
+            if isinstance(cand, dict):
+                rec_raw = str(cand.get("raw_chat_key") or "").strip()
+                rec_bid = str(cand.get("bot_id") or "").strip()
+                raw_ok = (not clean_raw) or (not rec_raw) or (rec_raw == clean_raw)
+                bid_ok = (not eff_bid) or (not rec_bid) or (rec_bid.lower() == eff_bid.lower())
+                if raw_ok and bid_ok:
+                    snap = dict(cand)
+
+        if snap is None:
+            return ("no_snapshot", None, "")
+
+        item_ids = [str(x).strip() for x in (snap.get("item_ids") or []) if str(x or "").strip()]
+        if not (1 <= int(idx_1based) <= len(item_ids)):
+            return (
+                "missing",
+                None,
+                "⚠️ 未读列表已变化，该条目已处理或编号已失效，请先回复「未读」刷新后再选。",
+            )
+        target_id = item_ids[int(idx_1based) - 1]
+        missed, _ = filter_wecom_undelivered_for_chat(
+            load_wecom_undelivered(),
+            chat_key=clean_raw,
+            bot_id=eff_bid,
+        )
+        for it in missed:
+            if isinstance(it, dict) and str(it.get("id") or "").strip() == target_id:
+                return ("ok", it, "")
+        return (
+            "missing",
+            None,
+            "⚠️ 未读列表已变化，该条目已处理或编号已失效，请先回复「未读」刷新后再选。",
+        )
+
+    @staticmethod
+    def _inspect_undelivered_item_chunks(item: dict[str, Any]) -> dict[str, Any]:
+        raw_states = item.get("chunk_states") if isinstance(item.get("chunk_states"), list) else []
+        raw_chunks = item.get("chunks") if isinstance(item.get("chunks"), list) else []
+        raw_indices = item.get("chunk_indices") if isinstance(item.get("chunk_indices"), list) else []
+        d_state = str(item.get("delivery_state") or "unsent").strip().lower()
+        norm_states: list[str] = []
+        if raw_states:
+            norm_states = [str(s or "unsent").strip().lower() for s in raw_states]
+        elif raw_chunks:
+            fallback_st = d_state if d_state in ("confirmed", "unconfirmed", "unsent") else "unsent"
+            norm_states = [fallback_st] * len(raw_chunks)
+        else:
+            fallback_st = d_state if d_state in ("confirmed", "unconfirmed", "unsent") else "unsent"
+            norm_states = [fallback_st]
+        confirmed_cnt = sum(
+            1 for s in norm_states if s in ("confirmed", "sent", "ok", "delivered", "done", "acked")
+        )
+        unconfirmed_cnt = sum(
+            1 for s in norm_states if s in ("unconfirmed", "sent_unconfirmed", "unknown", "uncertain", "maybe_sent")
+        )
+        unsent_cnt = max(0, len(norm_states) - confirmed_cnt - unconfirmed_cnt)
+        try:
+            declared_total = int(item.get("total_chunks") or 0)
+        except (TypeError, ValueError):
+            declared_total = 0
+        total_cnt = max(1, declared_total, len(norm_states))
+        if item.get("confirmed_chunks") is not None:
+            try:
+                confirmed_cnt = max(confirmed_cnt, int(item.get("confirmed_chunks") or 0))
+            except (TypeError, ValueError):
+                pass
+        elif total_cnt > len(norm_states):
+            confirmed_cnt = max(confirmed_cnt, total_cnt - len(norm_states))
+        confirmed_cnt = min(total_cnt, confirmed_cnt)
+        return {
+            "chunk_states": norm_states,
+            "chunk_indices": list(raw_indices),
+            "total": total_cnt,
+            "confirmed": confirmed_cnt,
+            "unconfirmed": unconfirmed_cnt,
+            "unsent": unsent_cnt,
+            "delivery_state": d_state,
+        }
+
+    def _build_delivery_card_and_verify_text(
+        self,
+        item: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        verify_mode: bool = False,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        iid = str(item.get("id") or "").strip()
+        stats = self._inspect_undelivered_item_chunks(item)
+        item_priv = is_undelivered_item_private(item, cfg)
+        conv_id = str(item.get("conversation_id") or item.get("conv_id") or "").strip()
+        proj_name = "" if item_priv else str(item.get("workspace") or item.get("project_name") or "").strip()
+        summary = "" if item_priv else str(item.get("summary") or item.get("title") or "").strip()[:80]
+        card = build_task_result_delivery_card(
+            iid,
+            total_chunks=int(stats["total"]),
+            confirmed_chunks=int(stats["confirmed"]),
+            unsent_chunks=int(stats["unsent"]),
+            unconfirmed_chunks=int(stats["unconfirmed"]),
+            chunk_states=list(stats["chunk_states"]),
+            chunk_indices=list(stats["chunk_indices"]),
+            conv_id=conv_id,
+            project_name=proj_name,
+            summary=summary,
+            privacy_mode=item_priv,
+            verify_mode=verify_mode,
+        )
+        raw_indices = list(stats["chunk_indices"])
+        parsed_indices: list[int] = []
+        for raw_i in raw_indices:
+            try:
+                parsed_indices.append(int(raw_i))
+            except (TypeError, ValueError):
+                continue
+        zero_based = bool(parsed_indices) and any(i == 0 for i in parsed_indices)
+        hdr_prefix = "🔍 送达状态核对" if verify_mode else "📬 任务结果投递状态"
+        lines = [f"{hdr_prefix}（已确认 {stats['confirmed']}/{stats['total']} 段）："]
+        if conv_id:
+            lines.append(f"🆔 会话：#{conv_id[:8]}")
+        if (not item_priv) and proj_name:
+            lines.append(f"📁 项目：{proj_name}")
+        for pos, st in enumerate(stats["chunk_states"]):
+            if pos < len(parsed_indices):
+                seg_no = parsed_indices[pos] + 1 if zero_based else max(1, parsed_indices[pos])
+            else:
+                seg_no = pos + 1
+            if st in ("confirmed", "sent", "ok", "delivered", "done", "acked"):
+                lines.append(f"• 第 {seg_no} 段：✅ 已确认送达")
+            elif st in ("unconfirmed", "sent_unconfirmed", "unknown", "uncertain", "maybe_sent"):
+                lines.append(f"• 第 {seg_no} 段：⚠️ 发送未确认（可能已送达）")
+            else:
+                lines.append(f"• 第 {seg_no} 段：❌ 未发送")
+        if stats["unconfirmed"] > 0:
+            lines.append("\nℹ️ 若手机已收到对应分段，请点「我已收到」移除队列；若确认未收到，请点「确认重发结果」（可能重复）。")
+        elif stats["unsent"] > 0:
+            lines.append("\n👉 请点击下方「补发未发段」仅补发尚未发出的分段。")
+        else:
+            lines.append("\n✅ 各分段均已确认，可点「我已收到」清理记录。")
+        return (card, "\n".join(lines), stats)
+
+    def replay_unread_snapshot(
+        self,
+        snap_id: str,
+        *,
+        chat_key: str = "",
+        raw_chat_key: str = "",
+        bot_id: str = "",
+        task_id: str = "",
+        sender_userid: str = "",
+    ) -> dict[str, Any]:
+        """Replay ONLY undelivered items captured in the clicked unread card snapshot, leaving newer arrivals intact."""
+        cfg = load_config()
+        sid = str(snap_id or "").strip()
+        tid = str(task_id or "").strip()
+        ck = str(chat_key or "").strip()
+        clean_raw_chat = str(raw_chat_key or self._extract_raw_chat_from_key(ck)).strip()
+        eff_bid = str(bot_id or "").strip() or (
+            str(cfg.get("wecom_bot_id") or "").strip() if clean_raw_chat else ""
+        )
+        now = time.time()
+
+        rec: dict[str, Any] | None = None
+        matched_sid = ""
+        with self._state_lock:
+            for old_k, old_v in list(self._unread_snapshots.items()):
+                if not isinstance(old_v, dict) or (now - float(old_v.get("created_at") or 0.0)) > 3600.0:
+                    self._unread_snapshots.pop(old_k, None)
+            if sid and sid != "_":
+                cand = self._unread_snapshots.get(sid)
+                if isinstance(cand, dict):
+                    rec = dict(cand)
+                    matched_sid = sid
+            elif tid:
+                for k_s, cand in self._unread_snapshots.items():
+                    if isinstance(cand, dict) and str(cand.get("task_id") or "").strip() == tid:
+                        rec = dict(cand)
+                        matched_sid = k_s
+                        break
+
+        current_items, _ = filter_wecom_undelivered_for_chat(
+            load_wecom_undelivered(),
+            chat_key=clean_raw_chat,
+            bot_id=eff_bid,
+        )
+
+        scope_ok = False
+        if isinstance(rec, dict):
+            rec_raw = str(rec.get("raw_chat_key") or "").strip()
+            rec_bid = str(rec.get("bot_id") or "").strip()
+            rec_tid = str(rec.get("task_id") or "").strip()
+            raw_ok = (not clean_raw_chat) or (not rec_raw) or (rec_raw == clean_raw_chat)
+            bid_ok = (not eff_bid) or (not rec_bid) or (rec_bid.lower() == eff_bid.lower())
+            tid_ok = (not tid) or (not rec_tid) or (rec_tid == tid)
+            scope_ok = raw_ok and bid_ok and tid_ok
+
+        def _build_refreshed_card_for(items_list: list[dict[str, Any]]) -> dict[str, Any] | None:
+            if not items_list:
+                return None
+            any_new_priv = bool(cfg.get("privacy_mode", False)) or any(
+                is_undelivered_item_private(x, cfg) for x in items_list
+            )
+            latest_sm = ""
+            if not any_new_priv:
+                for it_n in reversed(items_list):
+                    cand_sm = str(it_n.get("summary") or it_n.get("title") or "").strip()[:45]
+                    if cand_sm:
+                        latest_sm = cand_sm
+                        break
+            new_snap_id = uuid.uuid4().hex[:10]
+            rc = build_undelivered_card(
+                len(items_list),
+                latest_sm,
+                privacy_mode=any_new_priv,
+                snapshot_token=new_snap_id,
+            )
+            self._save_unread_snapshot(
+                new_snap_id,
+                task_id=str(rc.get("task_id") or "").strip(),
+                chat_key=ck or str((rec or {}).get("chat_key") or ""),
+                raw_chat_key=clean_raw_chat,
+                bot_id=eff_bid,
+                item_ids=[str(x.get("id") or "") for x in items_list if str(x.get("id") or "").strip()],
+                sender_userid=sender_userid,
+            )
+            return rc
+
+        if not scope_ok or not isinstance(rec, dict):
+            refreshed = _build_refreshed_card_for(current_items) if current_items else None
+            msg_exp = "⚠️ 该未读卡片已失效或已过期，未补发任何记录；请发「未读」查看最新列表。"
+            return {
+                "ok": False,
+                "replayed": 0,
+                "new_count": len(current_items),
+                "card_label": "卡片已失效请刷新",
+                "reply": msg_exp,
+                "replies": [msg_exp],
+                "refreshed_card": refreshed,
+            }
+
+        snap_ids = [str(i).strip() for i in (rec.get("item_ids") or []) if str(i or "").strip()]
+        snap_id_set = set(snap_ids)
+        current_by_id = {
+            str(x.get("id") or "").strip(): x
+            for x in current_items
+            if isinstance(x, dict) and str(x.get("id") or "").strip()
+        }
+        matched_items = [current_by_id[i] for i in snap_ids if i in current_by_id]
+        new_items = [
+            x
+            for x in current_items
+            if isinstance(x, dict) and str(x.get("id") or "").strip() not in snap_id_set
+        ]
+
+        if not matched_items:
+            with self._state_lock:
+                self._unread_snapshots.pop(matched_sid, None)
+            refreshed = _build_refreshed_card_for(new_items) if new_items else None
+            msg_none = (
+                f"ℹ️ 原卡片展示的记录已处理完毕，另有 {len(new_items)} 条新增未读保留，请查看最新未读卡片。"
+                if new_items
+                else "✅ 该未读卡片展示的记录已全部处理完毕，当前没有待补发项。"
+            )
+            return {
+                "ok": True,
+                "replayed": 0,
+                "new_count": len(new_items),
+                "card_label": f"原项已处理，新增{len(new_items)}条" if new_items else "无待补发记录",
+                "reply": msg_none,
+                "replies": [msg_none],
+                "refreshed_card": refreshed,
+            }
+
+        def _item_has_unsent_chunks(it_u: dict[str, Any]) -> bool:
+            cs_u = it_u.get("chunk_states")
+            if isinstance(cs_u, list) and cs_u:
+                return any(str(s or "").strip().lower() == "unsent" for s in cs_u)
+            return False
+
+        sending_items = [x for x in matched_items if str(x.get("delivery_state") or "").lower() == "sending"]
+        unsent_items = [
+            x
+            for x in matched_items
+            if str(x.get("delivery_state") or "unsent").lower() == "unsent"
+            or (
+                str(x.get("delivery_state") or "").lower() != "sending"
+                and _item_has_unsent_chunks(x)
+            )
+        ]
+        unsent_id_set = {str(x.get("id") or "") for x in unsent_items}
+        unconfirmed_items = [
+            x
+            for x in matched_items
+            if str(x.get("delivery_state") or "").lower() == "unconfirmed"
+            and str(x.get("id") or "") not in unsent_id_set
+        ]
+        if not unsent_items:
+            notes: list[str] = []
+            if sending_items:
+                notes.append(f"• {len(sending_items)} 条正在发送中，请等待回执")
+            if unconfirmed_items:
+                notes.append(
+                    f"• {len(unconfirmed_items)} 条状态为「未确认」（可能已送达但未收到企微回执），为防重复未自动批量补发；如确认未收到请发「未读」后用「补发 编号」逐条补发"
+                )
+            refreshed = _build_refreshed_card_for(new_items) if new_items else None
+            msg_skip = "ℹ️ 该卡片内没有「未发送」状态的暂存记录：\n" + "\n".join(notes)
+            return {
+                "ok": True,
+                "replayed": 0,
+                "new_count": len(new_items),
+                "card_label": "无未发送记录",
+                "reply": msg_skip,
+                "replies": [msg_skip],
+                "refreshed_card": refreshed,
+            }
+
+        orig_state_by_id = {
+            str(x.get("id") or ""): str(x.get("delivery_state") or "unsent").lower()
+            for x in unsent_items
+        }
+        claimed, skipped_sending = claim_wecom_undelivered_for_sending(
+            [str(x.get("id") or "") for x in unsent_items]
+        )
+        if not claimed:
+            msg_busy = "⏳ 该卡片内的暂存通知正在补发中，请等待回执确认。"
+            return {
+                "ok": False,
+                "replayed": 0,
+                "new_count": len(new_items),
+                "card_label": "正在补发中",
+                "reply": msg_busy,
+                "replies": [msg_busy],
+                "refreshed_card": None,
+            }
+
+        out = [f"📬 正在为你补发当前卡片快照中的 {len(claimed)} 条断线期间暂存通知：\n"]
+        for i, item in enumerate(claimed, 1):
+            iid_c = str(item.get("id") or "")
+            item["_replay_mode"] = "unsent_only"
+            item["_prior_state"] = orig_state_by_id.get(
+                iid_c,
+                str(item.get("prior_delivery_state") or "unsent").lower(),
+            )
+            full_txt_i, _chunks_i, safe_rs_i, item_priv_i = render_undelivered_item_for_send(item, cfg)
+            if item_priv_i:
+                item["privacy_mode"] = True
+            out.append(f"--- [{i}] ({item.get('timestamp', '')} · {safe_rs_i or '断线暂存'}) ---\n{full_txt_i}")
+        self._register_replay_batch(ck or str(rec.get("chat_key") or ""), claimed)
+        with self._state_lock:
+            self._unread_snapshots.pop(matched_sid, None)
+        if skipped_sending:
+            out.append(f"（另有 {len(skipped_sending)} 条正在发送中，已跳过）")
+        if unconfirmed_items:
+            out.append(
+                f"⚠️ 另有 {len(unconfirmed_items)} 条状态为「未确认」（可能已送达），未自动重发；如需重发请发「未读」后用「补发 编号」。"
+            )
+        refreshed = _build_refreshed_card_for(new_items) if new_items else None
+        if new_items:
+            out.append(f"ℹ️ 另有 {len(new_items)} 条新增未读未包含在原卡片中，已为你保留并生成最新未读卡片。")
+        replies_out = split_chunks("\n\n".join(out), max_len=1500)
+        return {
+            "ok": True,
+            "replayed": len(claimed),
+            "new_count": len(new_items),
+            "card_label": f"已补发 {len(claimed)} 条" + (f"，新增{len(new_items)}条保留" if new_items else ""),
+            "reply": replies_out[0] if replies_out else "",
+            "replies": replies_out,
+            "refreshed_card": refreshed,
+        }
 
     def clear_unread_snapshot(
         self,
@@ -3680,23 +4107,78 @@ class AgyController:
                 return ""
             return str(entry.get("quoted_prefix") or "").strip()
 
-    def clear_staged_inbound_media(self, chat_key: str = "", *, sender_userid: str = "") -> int:
-        """Clear any staged inbound media for chat_key (scoped by sender in group chats) and return cleared count."""
+    def clear_staged_inbound_media(
+        self,
+        chat_key: str = "",
+        *,
+        sender_userid: str = "",
+        batch_id: str = "",
+    ) -> int:
+        """Clear staged inbound media for chat_key (optionally scoped to a single `batch_id`) without deleting disk files."""
         mkey = self._media_state_key(chat_key, sender_userid)
+        clean_bid = str(batch_id or "").strip()
         seen_paths: set[str] = set()
         with self._state_lock:
-            entry = self._pending_inbound_media.pop(mkey, None)
+            if not clean_bid:
+                entry = self._pending_inbound_media.pop(mkey, None)
+                if isinstance(entry, dict):
+                    for it in entry.get("files") or []:
+                        if isinstance(it, dict) and str(it.get("path") or "").strip():
+                            seen_paths.add(os.path.normcase(os.path.normpath(str(it["path"]))))
+                buckets = self._pending_inbound_media_by_target.pop(mkey, None)
+                if isinstance(buckets, dict):
+                    for bent in buckets.values():
+                        if isinstance(bent, dict):
+                            for it in bent.get("files") or []:
+                                if isinstance(it, dict) and str(it.get("path") or "").strip():
+                                    seen_paths.add(os.path.normcase(os.path.normpath(str(it["path"]))))
+                return len(seen_paths)
+
+            entry = self._pending_inbound_media.get(mkey)
             if isinstance(entry, dict):
+                kept_main: list[dict[str, Any]] = []
                 for it in entry.get("files") or []:
-                    if isinstance(it, dict) and str(it.get("path") or "").strip():
-                        seen_paths.add(os.path.normcase(os.path.normpath(str(it["path"]))))
-            buckets = self._pending_inbound_media_by_target.pop(mkey, None)
+                    if not isinstance(it, dict):
+                        continue
+                    if str(it.get("batch_id") or "").strip() == clean_bid:
+                        p_str = str(it.get("path") or "").strip()
+                        if p_str:
+                            seen_paths.add(os.path.normcase(os.path.normpath(p_str)))
+                    else:
+                        kept_main.append(it)
+                if kept_main:
+                    entry["files"] = kept_main
+                else:
+                    self._pending_inbound_media.pop(mkey, None)
+
+            buckets = self._pending_inbound_media_by_target.get(mkey)
             if isinstance(buckets, dict):
-                for bent in buckets.values():
-                    if isinstance(bent, dict):
-                        for it in bent.get("files") or []:
-                            if isinstance(it, dict) and str(it.get("path") or "").strip():
-                                seen_paths.add(os.path.normcase(os.path.normpath(str(it["path"]))))
+                for bk, bent in list(buckets.items()):
+                    if not isinstance(bent, dict):
+                        buckets.pop(bk, None)
+                        continue
+                    kept_b: list[dict[str, Any]] = []
+                    for it in bent.get("files") or []:
+                        if not isinstance(it, dict):
+                            continue
+                        if str(it.get("batch_id") or "").strip() == clean_bid:
+                            p_str = str(it.get("path") or "").strip()
+                            if p_str:
+                                seen_paths.add(os.path.normcase(os.path.normpath(p_str)))
+                        else:
+                            kept_b.append(it)
+                    if kept_b:
+                        bent["files"] = kept_b
+                    else:
+                        buckets.pop(bk, None)
+                if not buckets:
+                    self._pending_inbound_media_by_target.pop(mkey, None)
+                elif mkey not in self._pending_inbound_media:
+                    newest_bk = max(
+                        buckets.keys(),
+                        key=lambda k: float(buckets[k].get("created_at") or 0.0),
+                    )
+                    self._pending_inbound_media[mkey] = dict(buckets[newest_bk])
         return len(seen_paths)
 
     def _consume_staged_inbound_media(
@@ -3707,9 +4189,11 @@ class AgyController:
         target_conv_id: str = "",
         explicit_target: bool = False,
         allow_cross_target: bool = False,
+        expected_batch_id: str = "",
     ) -> list[dict[str, Any]]:
         mkey = self._media_state_key(chat_key, sender_userid)
         t_cid = (target_conv_id or "").strip()
+        clean_exp_bid = str(expected_batch_id or "").strip()
         now = time.time()
         with self._state_lock:
             buckets = self._prune_media_buckets_unlocked(mkey, now)
@@ -3717,6 +4201,80 @@ class AgyController:
             if isinstance(cur, dict) and (now - float(cur.get("created_at") or 0.0)) > INBOUND_MEDIA_TTL_SEC:
                 self._pending_inbound_media.pop(mkey, None)
                 cur = None
+
+            if clean_exp_bid:
+                extracted: list[dict[str, Any]] = []
+                seen_norm: set[str] = set()
+
+                def _split_batch(files_in: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    matched_f: list[dict[str, Any]] = []
+                    kept_f: list[dict[str, Any]] = []
+                    for it in files_in or []:
+                        if not isinstance(it, dict):
+                            continue
+                        if str(it.get("batch_id") or "").strip() == clean_exp_bid:
+                            p_s = str(it.get("path") or "").strip()
+                            if p_s:
+                                np = os.path.normcase(os.path.normpath(p_s))
+                                if np not in seen_norm:
+                                    seen_norm.add(np)
+                                    matched_f.append(dict(it))
+                        else:
+                            kept_f.append(it)
+                    return matched_f, kept_f
+
+                if t_cid and buckets:
+                    for bk in list(buckets.keys()):
+                        if self._media_cid_matches(bk, t_cid):
+                            bent = buckets.get(bk)
+                            if isinstance(bent, dict):
+                                m_f, k_f = _split_batch(bent.get("files") or [])
+                                extracted.extend(m_f)
+                                if k_f:
+                                    bent["files"] = k_f
+                                else:
+                                    buckets.pop(bk, None)
+                    if not buckets:
+                        self._pending_inbound_media_by_target.pop(mkey, None)
+
+                skip_cur = False
+                if explicit_target and t_cid and (not allow_cross_target) and isinstance(cur, dict):
+                    cur_cid = str(cur.get("quoted_conv_id") or "").strip() or self._resolve_media_target_id(
+                        str(cur.get("quoted_prefix") or "")
+                    )
+                    if cur_cid and not self._media_cid_matches(cur_cid, t_cid):
+                        skip_cur = True
+
+                if (not skip_cur) and isinstance(cur, dict):
+                    m_cur, k_cur = _split_batch(cur.get("files") or [])
+                    extracted.extend(m_cur)
+                    if k_cur:
+                        cur["files"] = k_cur
+                    else:
+                        self._pending_inbound_media.pop(mkey, None)
+
+                if isinstance(buckets, dict):
+                    for bk in list(buckets.keys()):
+                        if explicit_target and t_cid and (not allow_cross_target) and not self._media_cid_matches(bk, t_cid):
+                            continue
+                        bent = buckets.get(bk)
+                        if isinstance(bent, dict):
+                            m_b, k_b = _split_batch(bent.get("files") or [])
+                            extracted.extend(m_b)
+                            if k_b:
+                                bent["files"] = k_b
+                            else:
+                                buckets.pop(bk, None)
+                    if not buckets:
+                        self._pending_inbound_media_by_target.pop(mkey, None)
+                    elif mkey not in self._pending_inbound_media:
+                        newest_bk = max(
+                            buckets.keys(),
+                            key=lambda k: float(buckets[k].get("created_at") or 0.0),
+                        )
+                        self._pending_inbound_media[mkey] = dict(buckets[newest_bk])
+
+                return extracted
 
             if t_cid and buckets:
                 matched_bk = ""
@@ -4809,6 +5367,8 @@ class AgyController:
         bound_proj: dict[str, str] | None,
         resume_browser: bool = False,
         extra_remaining_files: list[tuple[int, dict[str, Any]]] | None = None,
+        sender_userid: str = "",
+        chattype: str = "",
     ) -> list[str]:
         if not send_file_cb:
             return ["❌ 当前通道暂不支持直接传文件，请通过企业微信长连接操作。"]
@@ -4831,6 +5391,9 @@ class AgyController:
                 bound_proj=bound_proj,
                 extra_remaining_files=extra_remaining_files,
                 resume_browser=resume_browser,
+                sender_userid=sender_userid,
+                chattype=chattype,
+                file_identity=only,
             )
         results_send: list[tuple[int, str, str]] = []
         confirm_cards: list[tuple[str, dict[str, Any] | None]] = []
@@ -4850,11 +5413,14 @@ class AgyController:
                 confirmed=False,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                sender_userid=sender_userid,
+                chattype=chattype,
+                file_identity=ent_s,
             )
             joined_one = "\n".join(str(x) for x in res_one)
             results_send.append((idx_s, fname_s, joined_one))
             m_fc_id = re.search(r"\b(fc_[0-9a-fA-F]{6,20})\b", joined_one)
-            if m_fc_id and "附件发送确认" in joined_one:
+            if m_fc_id and ("附件发送确认" in joined_one or "即将发到" in joined_one):
                 with self._state_lock:
                     fc_card = self._reply_card_by_chat.get(self._base_chat_key(chat_key))
                 confirm_cards.append((m_fc_id.group(1), fc_card if isinstance(fc_card, dict) else None))
@@ -4868,7 +5434,7 @@ class AgyController:
         elif len(confirm_cards) >= 2:
             self._set_reply_card(chat_key, None)
             fc_cmds = "、".join(f"确认发送 {fid}" for fid, _ in confirm_cards)
-            lines_s.append(f"\n⚠️ 本批次有 {len(confirm_cards)} 个项目外文件需逐一确认：{fc_cmds}。")
+            lines_s.append(f"\n⚠️ 本批次有 {len(confirm_cards)} 个文件需逐一确认：{fc_cmds}。")
         elif resume_browser and _cards_enabled(load_config()):
             pid_for_card = str(project_id or "").strip()
             if not pid_for_card and conv_id:
@@ -4890,6 +5456,7 @@ class AgyController:
                     cwd=cwd,
                     project_id=pid_for_card,
                     chat_key=chat_key,
+                    owner_userid=sender_userid,
                 )
             self._set_reply_card(chat_key, post_card)
         else:
@@ -4906,6 +5473,7 @@ class AgyController:
         project_id: str = "",
         chat_key: str = "",
         sender_userid: str = "",
+        chattype: str = "",
         send_file_cb: Callable[[str], tuple[bool, str]] | None = None,
         send_ack: Callable[[str], None] | None = None,
         bound_bot: dict[str, Any] | None = None,
@@ -4992,6 +5560,8 @@ class AgyController:
             bound_proj=bound_proj,
             resume_browser=True,
             extra_remaining_files=rem_siblings,
+            sender_userid=sender_userid,
+            chattype=chattype,
         )
 
     def _handle_fbr_send_item(
@@ -5005,6 +5575,7 @@ class AgyController:
         project_id: str = "",
         chat_key: str = "",
         sender_userid: str = "",
+        chattype: str = "",
         send_file_cb: Callable[[str], tuple[bool, str]] | None = None,
         send_ack: Callable[[str], None] | None = None,
         bound_bot: dict[str, Any] | None = None,
@@ -5120,6 +5691,9 @@ class AgyController:
             bound_proj=bound_proj,
             extra_remaining_files=sibling_files,
             resume_browser=True,
+            sender_userid=sender_userid,
+            chattype=chattype,
+            file_identity=chosen_ent,
         )
 
     def _resolve_selected_files_for_action(
@@ -5258,6 +5832,8 @@ class AgyController:
         chat_key: str,
         bound_bot: dict[str, Any] | None,
         bound_proj: dict[str, str] | None,
+        chattype: str = "",
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         v = str(verb or "").strip().lower()
         if v == "clear":
@@ -5371,6 +5947,8 @@ class AgyController:
                 send_ack=send_ack,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                sender_userid=sender_userid,
+                chattype=chattype,
             )
 
         if v == "analyze":
@@ -5412,6 +5990,8 @@ class AgyController:
                 sender_userid=sender_userid,
                 bot_id=bot_id,
                 chat_key=chat_key,
+                chattype=chattype,
+                on_target_resolved=on_target_resolved,
             )
 
         return ["⚠️ 不支持的文件操作。"]
@@ -5545,7 +6125,7 @@ class AgyController:
             for rec in snaps.values():
                 if not isinstance(rec, dict):
                     continue
-                if str(rec.get("status") or "pending").strip().lower() != "pending":
+                if str(rec.get("status") or "pending").strip().lower() not in ("pending", "uncertain"):
                     continue
                 rcid = str(rec.get("conv_id") or "").strip().lower()
                 if rcid and (rcid == cid_low or (len(cid_low) >= 6 and rcid.startswith(cid_low))):
@@ -5692,7 +6272,46 @@ class AgyController:
             except OSError:
                 pass
 
+        # Fail closed when live choice, desktop run_state, AND transcript are all unavailable!
+        if not run_state:
+            return ("unreachable", "暂时连不上电脑，点击重新核对")
         return ("ok", "")
+
+    def finalize_waiting_choice_submission(
+        self,
+        task_id: str,
+        outcome: str,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Finalize a `submitting` waiting-choice snapshot after desktop dispatch confirms/fails/uncertain."""
+        tid = str(task_id or "").strip()
+        out_low = str(outcome or "").strip().lower()
+        if not tid or out_low not in ("confirmed", "failed", "uncertain"):
+            return {"ok": False, "status": "", "chosen_label": ""}
+        with self._state_lock:
+            snaps = getattr(self, "_waiting_choice_snapshots", None)
+            rec = snaps.get(tid) if isinstance(snaps, dict) else None
+            if not isinstance(rec, dict):
+                return {"ok": False, "status": "", "chosen_label": ""}
+            chosen_lbl = str(rec.get("chosen_label") or "").strip()
+            if out_low == "confirmed":
+                rec["status"] = "submitted_mobile"
+                rec.pop("submitting_at", None)
+                if reason:
+                    rec["finalize_reason"] = str(reason)
+                return {"ok": True, "status": "submitted_mobile", "chosen_label": chosen_lbl}
+            if out_low == "failed":
+                rec["status"] = "pending"
+                rec.pop("submitting_at", None)
+                if reason:
+                    rec["finalize_reason"] = str(reason)
+                return {"ok": True, "status": "pending", "chosen_label": chosen_lbl}
+            rec["status"] = "uncertain"
+            rec.pop("submitting_at", None)
+            if reason:
+                rec["finalize_reason"] = str(reason)
+            return {"ok": True, "status": "uncertain", "chosen_label": chosen_lbl}
 
     def resolve_waiting_choice_indices(
         self,
@@ -5732,10 +6351,19 @@ class AgyController:
         cur_status = str(snap.get("status") or "pending").strip().lower()
         if cur_status == "submitted_mobile":
             return ("", "该选择已提交")
+        if cur_status == "submitting":
+            return ("", "提交中，请稍候")
         if cur_status == "desktop_answered":
             return ("", "这道题已在电脑处理，未重复提交")
         if cur_status == "dismissed_pc":
             return ("", "已转回电脑端选择")
+        if cur_status == "uncertain":
+            live_st_u, live_rsn_u = self._verify_waiting_choice_live_state(snap)
+            if live_st_u in ("desktop_answered", "invalidated"):
+                return ("", live_rsn_u or "这道题已失效，请查看当前问题")
+            if live_st_u == "unreachable":
+                return ("", live_rsn_u or "暂时连不上电脑，点击重新核对")
+            return ("", "上次提交状态待核对，请先发「列表」或到电脑确认，避免重复提交")
         if cur_status != "pending":
             return ("", "这道题已失效，请查看当前问题")
 
@@ -5746,10 +6374,18 @@ class AgyController:
             return ("", "这道题已失效，请查看当前问题")
 
         live_status, live_reason = self._verify_waiting_choice_live_state(snap)
+        if live_status == "unreachable":
+            return ("", live_reason or "暂时连不上电脑，点击重新核对")
         if live_status != "ok":
             return ("", live_reason or "这道题已失效，请查看当前问题")
 
-        # Atomically claim snapshot as submitted_mobile to prevent double submission
+        if len(valid_indices) == 1:
+            i_only = valid_indices[0]
+            chosen_label = clamp_text(opts[i_only - 1], 12)
+        else:
+            chosen_label = f"{len(valid_indices)} 项"
+
+        # Atomically claim snapshot as `submitting` (NOT `submitted_mobile`) until desktop confirms!
         with self._state_lock:
             snaps = getattr(self, "_waiting_choice_snapshots", None)
             live_rec = snaps.get(tid) if isinstance(snaps, dict) else None
@@ -5758,11 +6394,17 @@ class AgyController:
             live_st_now = str(live_rec.get("status") or "pending").strip().lower()
             if live_st_now == "submitted_mobile":
                 return ("", "该选择已提交")
+            if live_st_now == "submitting":
+                return ("", "提交中，请稍候")
             if live_st_now == "desktop_answered":
                 return ("", "这道题已在电脑处理，未重复提交")
+            if live_st_now == "uncertain":
+                return ("", "上次提交状态待核对，请先发「列表」或到电脑确认，避免重复提交")
             if live_st_now != "pending":
                 return ("", "这道题已失效，请查看当前问题")
-            live_rec["status"] = "submitted_mobile"
+            live_rec["status"] = "submitting"
+            live_rec["submitting_at"] = time.time()
+            live_rec["chosen_label"] = chosen_label
 
         q_raw = str(snap.get("question") or "").strip()
         q_short = clamp_text(" ".join(q_raw.splitlines()), 80) if q_raw else ""
@@ -5770,15 +6412,14 @@ class AgyController:
         if len(valid_indices) == 1:
             i = valid_indices[0]
             chosen = opts[i - 1]
-            short_lbl = clamp_text(chosen, 12)
             return (
                 f"#{sid_low} {q_ctx}我选择：{i}. {chosen}。请直接按此选择继续执行。",
-                f"已选：{short_lbl}",
+                "📥 提交中，等待电脑确认...",
             )
         chosen_joined = "；".join(f"{i}. {opts[i - 1]}" for i in valid_indices)
         return (
             f"#{sid_low} {q_ctx}我多选以下项：{chosen_joined}。请直接按这些选择继续执行。",
-            f"已选 {len(valid_indices)} 项",
+            "📥 提交中，等待电脑确认...",
         )
 
     def resolve_card_action_command(
@@ -5801,9 +6442,41 @@ class AgyController:
         act = str(action or "").strip().lower()
         val = str(arg or "").strip()
         val_low = val.lower()
+        tid_check = str(task_id or "").strip()
         now = time.time()
 
+        def _resolve_card_history_more(raw_arg_hm: str) -> tuple[str, str]:
+            sid_part = str(raw_arg_hm or "").partition(":")[0].strip()
+            if sid_part and not re.fullmatch(r"[A-Za-z0-9_-]{4,36}", sid_part):
+                return ("", "会话参数无效")
+            base_k_hm = self._base_chat_key(key)
+            ukey_hm = self._user_state_key(key, uid)
+            with self._pages_lock:
+                for old_tid, old_rec in list(self._earlier_pages_by_card.items()):
+                    if not isinstance(old_rec, dict) or (now - float(old_rec.get("created_at") or 0.0)) > 1800.0:
+                        self._earlier_pages_by_card.pop(old_tid, None)
+                card_rec = dict(self._earlier_pages_by_card[tid_check]) if (tid_check and tid_check in self._earlier_pages_by_card) else None
+            if isinstance(card_rec, dict):
+                rec_ck = self._base_chat_key(str(card_rec.get("chat_key") or ""))
+                ck_ok = (not rec_ck) or (not base_k_hm) or (rec_ck == base_k_hm)
+                rec_owner = str(card_rec.get("owner_userid") or "").strip()
+                if uid and rec_owner and rec_owner.lower() != uid.lower() and ukey_hm != base_k_hm:
+                    return ("", "仅发起人可操作")
+                rec_cid = str(card_rec.get("conv_id") or "").strip()
+                sid_ok = (not sid_part) or (not rec_cid) or rec_cid.lower().startswith(sid_part.lower())
+                if ck_ok and sid_ok:
+                    eff_sid = sid_part or rec_cid[:8].lower()
+                    return (f"/history_more {tid_check} {eff_sid}".strip(), "已点：看更早")
+            if sid_part:
+                return (f"/history_more _ {sid_part}", "分页已过期，正在刷新原对话")
+            return ("", "分页已过期，请重新查看对话")
+
         if act == "cmd":
+            if val_low == "more" and tid_check:
+                with self._pages_lock:
+                    has_card_pg = tid_check in self._earlier_pages_by_card
+                if has_card_pg:
+                    return _resolve_card_history_more("")
             cmd_map = {
                 "task": ("提任务", "已点：提任务"),
                 "projects": ("项目", "已点：查看项目"),
@@ -5854,8 +6527,6 @@ class AgyController:
             if p_verb_low == "newfiles":
                 return (cmd_pa, lbl_pa)
             return (cmd_pa, "📥 已收到，正在提交...")
-
-        tid_check = str(task_id or "").strip()
 
         if act == "wait_pick" and val:
             raw_arg = str(arg or "")
@@ -5983,8 +6654,11 @@ class AgyController:
                     snap_state, snap_rec = load_file_card_snapshot(
                         tid_check,
                         chat_key=key,
+                        sender_userid=uid,
                         max_age_sec=FILE_LIST_TTL_SEC,
                     )
+                    if snap_state == "owner_mismatch":
+                        return ("", "仅发起人可操作")
                     if snap_state == "ok" and isinstance(snap_rec, dict):
                         rec_cid = str(snap_rec.get("conv_id") or "").strip()
                         snap_items = snap_rec.get("items_by_idx")
@@ -6013,6 +6687,7 @@ class AgyController:
             dec_tok, _, req_tok = val.partition(":")
             dec_low = dec_tok.strip().lower()
             req_id = req_tok.strip()
+            ukey_fc = self._user_state_key(key, uid)
             with self._state_lock:
                 self._prune_expired_file_confirms_unlocked(now)
                 pf: dict[str, Any] | None = None
@@ -6021,15 +6696,26 @@ class AgyController:
                     if isinstance(cand_pf, dict) and str(cand_pf.get("chat_key") or "").strip() == key:
                         pf = cand_pf
                 else:
-                    # Legacy card without req_id: only allow when there is a UNIQUE pending request for this chat!
+                    # Legacy card without req_id: resolve strictly for this user in group chats
                     act_list = self._active_file_confirms_for_chat_unlocked(key, now)
-                    if len(act_list) == 1:
-                        pf = act_list[0]
+                    own_list = [
+                        x
+                        for x in act_list
+                        if (not uid)
+                        or (not str(x.get("owner_userid") or "").strip())
+                        or str(x.get("owner_userid") or "").strip().lower() == uid.lower()
+                    ]
+                    if not own_list and act_list:
+                        return ("", "仅发起人可操作")
+                    if len(own_list) == 1:
+                        pf = own_list[0]
                         req_id = str(pf.get("req_id") or "")
-                    elif len(act_list) > 1:
+                    elif len(own_list) > 1:
                         return ("", "存在多个待确认文件，请点击新卡片确认")
                     else:
-                        pf = self._pending_file_confirm.get(key)
+                        pf = self._pending_file_confirm.get(ukey_fc)
+                        if pf is None and ukey_fc == key:
+                            pf = self._pending_file_confirm.get(key)
             if not isinstance(pf, dict):
                 return ("", "附件确认已过期")
             pf_owner = str(pf.get("owner_userid") or "").strip()
@@ -6095,8 +6781,41 @@ class AgyController:
             return (f"/retry_cli {req_id}".strip() if req_id else "改用CLI重试", "📥 已收到，正在提交...")
 
         if act == "unread":
+            if val_low.startswith("all:"):
+                snap_tok = val.split(":", 1)[1].strip()
+                cmd_rep = f"/replay_unread_snap {snap_tok or '_'} {tid_check}".strip()
+                return (cmd_rep, "📥 已收到，正在补发...")
             if val_low == "all":
+                has_tid_snap = False
+                if tid_check:
+                    with self._state_lock:
+                        has_tid_snap = any(
+                            isinstance(v_s, dict) and str(v_s.get("task_id") or "").strip() == tid_check
+                            for v_s in self._unread_snapshots.values()
+                        )
+                if has_tid_snap:
+                    return (f"/replay_unread_snap _ {tid_check}", "📥 已收到，正在补发...")
                 return ("补发全部", "已点：补发全部")
+            if val_low.startswith("resend_unsent:"):
+                uid_item = val.split(":", 1)[1].strip()
+                if not uid_item:
+                    return ("", "操作参数无效")
+                return (f"/unread_resend_unsent {uid_item}", "📥 已收到，正在补发...")
+            if val_low.startswith("resend_all:"):
+                uid_item = val.split(":", 1)[1].strip()
+                if not uid_item:
+                    return ("", "操作参数无效")
+                return (f"/unread_resend_all {uid_item}", "📥 已收到，正在重发...")
+            if val_low.startswith("verify:"):
+                uid_item = val.split(":", 1)[1].strip()
+                if not uid_item:
+                    return ("", "操作参数无效")
+                return (f"/unread_verify {uid_item}", "🔍 正在核对送达...")
+            if val_low.startswith("ack:"):
+                uid_item = val.split(":", 1)[1].strip()
+                if not uid_item:
+                    return ("", "操作参数无效")
+                return (f"/unread_ack {uid_item}", "✅ 已确认收到")
             if val_low.startswith("clear:"):
                 snap_tok = val.split(":", 1)[1].strip()
                 cmd_clr = f"/clear_unread_snap {snap_tok or '_'} {tid_check}".strip()
@@ -6215,6 +6934,8 @@ class AgyController:
                 return ("直存模式", "已开启直存")
             return ("", "")
 
+        if act == "conv_more":
+            return _resolve_card_history_more(val)
         if act == "conv_full" and val:
             return (f"#{val} 全文", "已点：展开全文")
         if act == "conv_detail" and val:
@@ -7935,7 +8656,7 @@ class AgyController:
             return None
 
         with self._state_lock:
-            self._files_view_ctx.pop((chat_key or "").strip(), None)
+            self._files_view_ctx.pop(view_key, None)
 
         # Always persist the selected project (whether it has existing conversations or not!)
         # so subsequent 「创建新对话 你的要求」 or 「状态」 targets this exact project instead of the previous project!
@@ -8064,11 +8785,16 @@ class AgyController:
         is_backgrounded: bool = False,
         read_only: bool = False,
         peek_only: bool = False,
+        sender_userid: str = "",
     ) -> str:
         """Render as much of the conversation transcript as possible without truncation; paginate ultra-long chats."""
+        base_k = self._base_chat_key(chat_key)
+        ukey_pg = self._user_state_key(chat_key, sender_userid)
         with self._pages_lock:
-            self._earlier_pages_by_chat[chat_key] = []
-            if not chat_key:
+            self._earlier_pages_by_member.pop(ukey_pg, None)
+            if ukey_pg == base_k:
+                self._earlier_pages_by_chat[base_k] = []
+            if not base_k:
                 self._earlier_pages = []
         sn_tag = f"[{slot_num}] " if slot_num else ""
         detail = extract_conversation_turns(conv_id) if conv_id else {}
@@ -8199,33 +8925,73 @@ class AgyController:
             if cur_page:
                 cur_page.reverse()
                 pages.append("\n\n".join(cur_page))
-        with self._pages_lock:
-            now_p = time.time()
-            for k_old, ts_old in list(self._earlier_pages_ts.items()):
-                if now_p - ts_old > 1800.0:
-                    self._earlier_pages_ts.pop(k_old, None)
-                    self._earlier_pages_by_chat.pop(k_old, None)
-            if chat_key:
-                self._earlier_pages_by_chat[chat_key] = pages
-                self._earlier_pages_ts[chat_key] = now_p
-                while len(self._earlier_pages_by_chat) > 30:
-                    oldest_k = min(
-                        self._earlier_pages_by_chat.keys(),
-                        key=lambda k: self._earlier_pages_ts.get(k, 0.0),
-                    )
-                    self._earlier_pages_by_chat.pop(oldest_k, None)
-                    self._earlier_pages_ts.pop(oldest_k, None)
-            else:
-                self._earlier_pages = pages
-                self._earlier_pages_by_chat[""] = pages
-                self._earlier_pages_ts[""] = now_p
-            remain_pages = len(pages)
+        remain_pages = len(pages)
         if remain_pages > 0:
-            self._set_reply_card(
-                chat_key,
-                _followup_card(remain_pages)
-                or build_earlier_pages_card(remain_pages, conv_id=conv_id, project_id=conv_proj_id),
+            card_pg = _followup_card(remain_pages) or build_earlier_pages_card(
+                remain_pages,
+                conv_id=conv_id,
+                project_id=conv_proj_id,
             )
+            card_pg_tid = str((card_pg or {}).get("task_id") or "").strip()
+            now_p = time.time()
+            page_state = {
+                "conv_id": conv_id,
+                "chat_key": base_k,
+                "ukey": ukey_pg,
+                "owner_userid": (sender_userid or "").strip(),
+                "proj_name": proj_name,
+                "conv_title": live_title,
+                "project_id": conv_proj_id,
+                "pages": list(pages),
+                "next_idx": 0,
+                "created_at": now_p,
+                "is_foreground": is_foreground,
+                "is_backgrounded": is_backgrounded,
+                "read_only": read_only,
+                "peek_only": peek_only,
+                "foreground_banner": clean_fg_banner,
+            }
+            with self._pages_lock:
+                for k_old, ts_old in list(self._earlier_pages_ts.items()):
+                    if now_p - ts_old > 1800.0:
+                        self._earlier_pages_ts.pop(k_old, None)
+                        self._earlier_pages_by_chat.pop(k_old, None)
+                for tid_old, rec_old in list(self._earlier_pages_by_card.items()):
+                    if not isinstance(rec_old, dict) or (now_p - float(rec_old.get("created_at") or 0.0)) > 1800.0:
+                        self._earlier_pages_by_card.pop(tid_old, None)
+                for mk_old, rec_old in list(self._earlier_pages_by_member.items()):
+                    if not isinstance(rec_old, dict) or (now_p - float(rec_old.get("created_at") or 0.0)) > 1800.0:
+                        self._earlier_pages_by_member.pop(mk_old, None)
+                if card_pg_tid:
+                    self._earlier_pages_by_card[card_pg_tid] = dict(page_state)
+                    while len(self._earlier_pages_by_card) > 60:
+                        oldest_tid = min(
+                            self._earlier_pages_by_card.keys(),
+                            key=lambda k: float(self._earlier_pages_by_card[k].get("created_at") or 0.0),
+                        )
+                        self._earlier_pages_by_card.pop(oldest_tid, None)
+                self._earlier_pages_by_member[ukey_pg] = dict(page_state)
+                while len(self._earlier_pages_by_member) > 60:
+                    oldest_mk = min(
+                        self._earlier_pages_by_member.keys(),
+                        key=lambda k: float(self._earlier_pages_by_member[k].get("created_at") or 0.0),
+                    )
+                    self._earlier_pages_by_member.pop(oldest_mk, None)
+                if base_k and ukey_pg == base_k:
+                    self._earlier_pages_by_chat[base_k] = list(pages)
+                    self._earlier_pages_ts[base_k] = now_p
+                    while len(self._earlier_pages_by_chat) > 30:
+                        oldest_k = min(
+                            self._earlier_pages_by_chat.keys(),
+                            key=lambda k: self._earlier_pages_ts.get(k, 0.0),
+                        )
+                        self._earlier_pages_by_chat.pop(oldest_k, None)
+                        self._earlier_pages_ts.pop(oldest_k, None)
+                elif not base_k:
+                    self._earlier_pages = list(pages)
+                    self._earlier_pages_by_chat[""] = list(pages)
+                    self._earlier_pages_ts[""] = now_p
+            self._set_reply_card(chat_key, card_pg)
         else:
             self._set_reply_card(chat_key, _followup_card(0))
         range_tip = (
@@ -8371,6 +9137,7 @@ class AgyController:
                 is_backgrounded=is_bg,
                 read_only=read_only,
                 peek_only=True,
+                sender_userid=sender_userid,
             )
         ]
 
@@ -8405,8 +9172,9 @@ class AgyController:
         }
         chosen_ws = str(chosen.get("workspace_path") or (bound_proj or {}).get("workspace_path") or "").strip()
         updates["remote_cwd"] = chosen_ws if (chosen_ws and Path(chosen_ws).is_dir()) else ""
+        view_key = self._user_state_key(chat_key, sender_userid)
         with self._state_lock:
-            self._files_view_ctx.pop((chat_key or "").strip(), None)
+            self._files_view_ctx.pop(view_key, None)
         cfg = self._bump_scoped_selection(
             updates,
             bot_id=bot_id,
@@ -8415,7 +9183,6 @@ class AgyController:
             chat_key=chat_key,
             sender_userid=sender_userid,
         )
-        view_key = self._user_state_key(chat_key, sender_userid)
         cur_list_mode_before = load_last_list_mode(chat_key=view_key)
         if explicit_switch or cur_list_mode_before not in ("running_convs", "recent_convs", "project_convs"):
             save_last_list_mode("convs", chat_key=view_key)
@@ -8444,6 +9211,7 @@ class AgyController:
             is_backgrounded=is_bg,
             read_only=not bool(cfg.get("remote_control_enabled", True)),
             peek_only=False,
+            sender_userid=sender_userid,
         )
         if explicit_switch:
             sn_lead = f"[{sn or slot_num}] " if (sn or slot_num) else ""
@@ -10148,11 +10916,7 @@ class AgyController:
             if (not is_fg and chat_key)
             else ""
         )
-        eff_checklist = (
-            bool(checklist_mode)
-            if checklist_mode is not None
-            else (live_state in ("RUN_STATE_RUNNING", "RUN_STATE_WAITING_FOR_USER"))
-        )
+        eff_checklist = bool(checklist_mode) if checklist_mode is not None else True
         return _call_with_supported_kwargs(
             build_conv_progress_text_and_card,
             cid,
@@ -10476,6 +11240,7 @@ class AgyController:
                 sender_userid=sender_userid,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                checklist_mode=True,
             )
             return (True, [prog_text], prog_card, False)
 
@@ -10502,6 +11267,7 @@ class AgyController:
                 sender_userid=sender_userid,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                checklist_mode=True,
             )
             return (True, [prog_text], prog_card, False)
 
@@ -10627,6 +11393,41 @@ class AgyController:
                 dirs.append(str(scratch))
         return dirs
 
+    def _store_files_view_ctx(
+        self,
+        chat_key: str,
+        *,
+        sender_userid: str = "",
+        conv_id: str = "",
+        cwd: str = "",
+        project_id: str = "",
+        items_by_idx: dict[str, dict[str, Any]] | None = None,
+    ) -> int:
+        ukey = self._user_state_key(chat_key, sender_userid)
+        now_ts = time.time()
+        with self._state_lock:
+            self._files_list_version_seq += 1
+            ver = self._files_list_version_seq
+            for old_k, old_v in list(self._files_view_ctx.items()):
+                if not isinstance(old_v, dict) or (now_ts - float(old_v.get("created_at") or 0.0)) > max(FILE_LIST_TTL_SEC * 2, 1800.0):
+                    self._files_view_ctx.pop(old_k, None)
+            self._files_view_ctx[ukey] = {
+                "conv_id": str(conv_id or "").strip(),
+                "cwd": str(cwd or "").strip(),
+                "project_id": str(project_id or "").strip(),
+                "owner_userid": str(sender_userid or "").strip(),
+                "list_version": ver,
+                "items_by_idx": {str(k): dict(v) for k, v in (items_by_idx or {}).items() if isinstance(v, dict)},
+                "created_at": now_ts,
+            }
+            while len(self._files_view_ctx) > 128:
+                oldest_k = min(
+                    self._files_view_ctx.keys(),
+                    key=lambda k: float((self._files_view_ctx.get(k) or {}).get("created_at") or 0.0),
+                )
+                self._files_view_ctx.pop(oldest_k, None)
+            return ver
+
     def _build_files_list_reply(
         self,
         conv_id: str,
@@ -10636,7 +11437,9 @@ class AgyController:
         *,
         bound_bot: dict[str, Any] | None = None,
         bound_proj: dict[str, str] | None = None,
+        sender_userid: str = "",
     ) -> str:
+        ukey = self._user_state_key(chat_key, sender_userid)
         proj_name, conv_title, sn = self._resolve_target_meta(
             conv_id,
             cwd,
@@ -10655,14 +11458,15 @@ class AgyController:
             allow_outside_workspace=allow_outside,
         )
         if not files:
-            save_last_files([], conv_id=conv_id, chat_key=chat_key)
-            with self._state_lock:
-                self._files_view_ctx[(chat_key or "").strip()] = {
-                    "conv_id": conv_id,
-                    "cwd": cwd,
-                    "project_id": project_id,
-                    "created_at": time.time(),
-                }
+            save_last_files([], conv_id=conv_id, chat_key=ukey)
+            self._store_files_view_ctx(
+                chat_key,
+                sender_userid=sender_userid,
+                conv_id=conv_id,
+                cwd=cwd,
+                project_id=project_id,
+                items_by_idx={},
+            )
             self._set_reply_card(
                 chat_key,
                 _call_card_builder_compat(
@@ -10677,15 +11481,17 @@ class AgyController:
                 f"{sn_tag}📎 对话「{conv_title}」里暂未自动识别到允许回传的现存文件。\n"
                 "💡 你可点击下方卡片「📁项目目录」浏览并勾选项目文件，或直接发「发文件 文件名」（如：发文件 main.pdf）查找！"
             )
-        save_last_files(files, conv_id=conv_id, chat_key=chat_key)
-        save_last_list_mode("files", chat_key=chat_key)
-        with self._state_lock:
-            self._files_view_ctx[(chat_key or "").strip()] = {
-                "conv_id": conv_id,
-                "cwd": cwd,
-                "project_id": project_id,
-                "created_at": time.time(),
-            }
+        snap_items = _build_file_snapshot_items(enumerate(files, 1))
+        save_last_files(files, conv_id=conv_id, chat_key=ukey)
+        save_last_list_mode("files", chat_key=ukey)
+        self._store_files_view_ctx(
+            chat_key,
+            sender_userid=sender_userid,
+            conv_id=conv_id,
+            cwd=cwd,
+            project_id=project_id,
+            items_by_idx=snap_items,
+        )
         allow_multi_select = _advanced_cards_enabled(cfg_now) and len(files) >= 2
         files_card = _call_card_builder_compat(
             build_files_list_card,
@@ -10701,11 +11507,12 @@ class AgyController:
         if files_tid:
             save_file_card_snapshot(
                 files_tid,
-                _build_file_snapshot_items(enumerate(files, 1)),
+                snap_items,
                 conv_id=conv_id,
                 cwd=cwd,
                 project_id=project_id,
                 chat_key=chat_key,
+                owner_userid=sender_userid,
             )
         self._set_reply_card(chat_key, files_card)
         id_tag = f" (#{conv_id[:8]})" if conv_id else ""
@@ -10730,7 +11537,9 @@ class AgyController:
         *,
         bound_bot: dict[str, Any] | None = None,
         bound_proj: dict[str, str] | None = None,
+        sender_userid: str = "",
     ) -> str:
+        ukey = self._user_state_key(chat_key, sender_userid)
         proj_name, conv_title, sn = self._resolve_target_meta(
             conv_id,
             cwd,
@@ -10749,14 +11558,15 @@ class AgyController:
             allow_outside_workspace=allow_outside,
         )
         if not files:
-            save_last_files([], conv_id=conv_id, chat_key=chat_key)
-            with self._state_lock:
-                self._files_view_ctx[(chat_key or "").strip()] = {
-                    "conv_id": conv_id,
-                    "cwd": cwd,
-                    "project_id": project_id,
-                    "created_at": time.time(),
-                }
+            save_last_files([], conv_id=conv_id, chat_key=ukey)
+            self._store_files_view_ctx(
+                chat_key,
+                sender_userid=sender_userid,
+                conv_id=conv_id,
+                cwd=cwd,
+                project_id=project_id,
+                items_by_idx={},
+            )
             self._set_reply_card(
                 chat_key,
                 _call_card_builder_compat(
@@ -10771,15 +11581,17 @@ class AgyController:
                 f"{sn_tag}📎 对话「{conv_title}」里暂未自动识别到允许回传的现存文件。\n"
                 "💡 你可点击下方卡片「📁项目目录」浏览并勾选项目文件，或直接发「发文件 文件名」（如：发文件 main.pdf）查找！"
             )
-        save_last_files(files, conv_id=conv_id, chat_key=chat_key)
-        save_last_list_mode("files", chat_key=chat_key)
-        with self._state_lock:
-            self._files_view_ctx[(chat_key or "").strip()] = {
-                "conv_id": conv_id,
-                "cwd": cwd,
-                "project_id": project_id,
-                "created_at": time.time(),
-            }
+        snap_items = _build_file_snapshot_items(enumerate(files, 1))
+        save_last_files(files, conv_id=conv_id, chat_key=ukey)
+        save_last_list_mode("files", chat_key=ukey)
+        self._store_files_view_ctx(
+            chat_key,
+            sender_userid=sender_userid,
+            conv_id=conv_id,
+            cwd=cwd,
+            project_id=project_id,
+            items_by_idx=snap_items,
+        )
         v_card: dict[str, Any] | None = None
         adv_enabled = _advanced_cards_enabled(cfg_now)
         cards_on = _cards_enabled(cfg_now)
@@ -10790,11 +11602,12 @@ class AgyController:
             if v_tid:
                 save_file_card_snapshot(
                     v_tid,
-                    _build_file_snapshot_items(enumerate(files, 1)),
+                    snap_items,
                     conv_id=conv_id,
                     cwd=cwd,
                     project_id=project_id,
                     chat_key=chat_key,
+                    owner_userid=sender_userid,
                 )
             self._set_reply_card(chat_key, v_card)
         elif cards_on:
@@ -10803,11 +11616,12 @@ class AgyController:
             if f_tid:
                 save_file_card_snapshot(
                     f_tid,
-                    _build_file_snapshot_items(enumerate(files, 1)),
+                    snap_items,
                     conv_id=conv_id,
                     cwd=cwd,
                     project_id=project_id,
                     chat_key=chat_key,
+                    owner_userid=sender_userid,
                 )
             self._set_reply_card(chat_key, f_card)
         else:
@@ -10849,8 +11663,20 @@ class AgyController:
         extra_remaining_files: list[tuple[int, dict[str, Any]]] | None = None,
         resume_browser: bool = False,
         sender_userid: str = "",
+        chattype: str = "",
+        file_identity: dict[str, Any] | None = None,
     ) -> list[str]:
         cfg_now = load_config()
+        privacy_on = bool(cfg_now.get("privacy_mode", False))
+        ukey = self._user_state_key(chat_key, sender_userid)
+        ct_low = str(chattype or "").strip().lower()
+        if ct_low == "group":
+            is_group_chat = True
+        elif ct_low == "single":
+            is_group_chat = False
+        else:
+            is_group_chat = bool((sender_userid or "").strip()) and ukey != (chat_key or "").strip()
+
         allow_outside = False if bound_proj is not None else bool(cfg_now.get("file_send_allow_outside_workspace", False))
         extra_dirs = self._collect_extra_dirs(conv_id, cwd, project_id=project_id)
         if bound_proj is not None:
@@ -10872,6 +11698,10 @@ class AgyController:
                 return [
                     f"🛡️ 专属机器人隔离拦截：文件「{fname}」位于本项目「{bound_proj['project_name']}」与本对话产物目录之外，禁止跨项目回传。"
                 ]
+            if privacy_on:
+                return [
+                    "🛡️ 安全策略拦截：该文件位于当前项目与本对话产物目录之外（🔒 隐私模式已隐藏路径与文件名）。"
+                ]
             return [
                 f"🛡️ 安全策略拦截：文件「{fname}」位于当前项目与本对话产物目录之外。\n"
                 f"📂 路径：{fpath}\n"
@@ -10879,35 +11709,118 @@ class AgyController:
             ]
 
         if not Path(fpath).is_file():
+            if privacy_on:
+                return ["❌ 文件已不存在（🔒 隐私模式已隐藏路径与文件名）。"]
             return [f"❌ 文件已不存在：{fpath}"]
 
-        # Cross-project / outside-workspace file always requires explicit path confirmation before upload
-        if scope == "outside_allowed" and not confirmed:
+        # Cross-project / outside-workspace OR group-chat files ALWAYS require explicit preview & confirmation before upload!
+        if (scope == "outside_allowed" or is_group_chat) and not confirmed:
             req_id = f"fc_{uuid.uuid4().hex[:10]}"
             now_ts = time.time()
+            ident_meta: dict[str, Any]
+            if isinstance(file_identity, dict) and file_identity.get("path"):
+                ident_meta = dict(file_identity)
+                if "mtime_ns" not in ident_meta or "size" not in ident_meta:
+                    refreshed_id = _build_file_snapshot_items(
+                        [(1, {"path": fpath, "name": fname, "size_text": fsize})]
+                    ).get("1")
+                    if isinstance(refreshed_id, dict):
+                        ident_meta = refreshed_id
+            else:
+                ident_meta = (
+                    _build_file_snapshot_items(
+                        [(1, {"path": fpath, "name": fname, "size_text": fsize})]
+                    ).get("1")
+                    or {"path": fpath, "name": fname, "size_text": fsize}
+                )
+            proj_label_fc, _ct_fc, _sn_fc = self._resolve_target_meta(
+                conv_id,
+                cwd,
+                use_global_slot=False,
+                bound_proj=bound_proj,
+            )
+            raw_chat_fc = self._extract_raw_chat_from_key(chat_key)
+            target_label = ("" if privacy_on else raw_chat_fc) if is_group_chat else ""
             entry_fc = {
                 "req_id": req_id,
                 "chat_key": (chat_key or "").strip(),
+                "ukey": ukey,
                 "owner_userid": (sender_userid or "").strip(),
+                "is_group": is_group_chat,
+                "chattype": str(chattype or "").strip() or ("group" if is_group_chat else "single"),
+                "file_identity": ident_meta,
                 "path": fpath,
+                "fpath": fpath,
                 "name": fname,
+                "fname": fname,
                 "size_text": fsize,
+                "fsize": fsize,
                 "conv_id": conv_id,
                 "cwd": cwd,
                 "project_id": project_id,
+                "project_label": proj_label_fc,
+                "target_label": target_label,
                 "created_at": now_ts,
             }
             with self._state_lock:
                 self._prune_expired_file_confirms_unlocked(now_ts)
                 self._pending_file_confirm_by_id[req_id] = entry_fc
-                self._pending_file_confirm[chat_key] = entry_fc
+                self._pending_file_confirm[ukey] = entry_fc
                 if len(self._pending_file_confirm_by_id) > 40:
                     oldest_rid = min(
                         self._pending_file_confirm_by_id.keys(),
                         key=lambda r: float(self._pending_file_confirm_by_id[r].get("created_at") or 0.0),
                     )
                     self._pending_file_confirm_by_id.pop(oldest_rid, None)
-            self._set_reply_card(chat_key, build_file_confirm_card(fname, fsize, fpath, req_id=req_id))
+            self._set_reply_card(
+                chat_key,
+                _call_card_builder_compat(
+                    build_file_confirm_card,
+                    fname,
+                    fsize,
+                    fpath,
+                    req_id=req_id,
+                    optional_kwargs={
+                        "is_group": is_group_chat,
+                        "target_label": target_label,
+                        "project_label": proj_label_fc,
+                        "conv_id": conv_id,
+                        "privacy_mode": privacy_on,
+                        "allow_reselect": True,
+                    },
+                ),
+            )
+            if is_group_chat:
+                if privacy_on:
+                    cid_line = f"🆔 会话：#{conv_id[:8]}\n" if conv_id else ""
+                    return [
+                        "⚠️ 附件发送确认 — 即将发到群聊（全群可见）：\n"
+                        f"{cid_line}"
+                        f"🔒 隐私模式已隐藏路径与文件名（大小：{fsize or '未知大小'}）\n"
+                        f"🆔 请求编号：`{req_id}`\n"
+                        f"👉 核对无误后请点击卡片「确认发到群」，或回复「确认发送 {req_id}」；回复「取消发送 {req_id}」可取消。"
+                    ]
+                tgt_disp = f"「{target_label}」" if target_label else "当前群聊"
+                ext_note = "（项目外文件 · 全群可见）" if scope == "outside_allowed" else "（全群可见）"
+                src_line = (
+                    f"📁 来源：{proj_label_fc}" + (f" #{conv_id[:8]}" if conv_id else "") + "\n"
+                    if (proj_label_fc or conv_id)
+                    else ""
+                )
+                return [
+                    f"⚠️ 附件发送确认 — 即将发到{tgt_disp}{ext_note}：\n"
+                    f"{src_line}"
+                    f"📄 文件：{fname}" + (f" ({fsize})" if fsize else "") + "\n"
+                    f"🆔 请求编号：`{req_id}`\n"
+                    f"👉 核对无误后请点击卡片「确认发到群」，或回复「确认发送 {req_id}」；回复「取消发送 {req_id}」可取消。"
+                ]
+            if privacy_on:
+                return [
+                    "⚠️ 附件发送确认（该文件位于当前项目与本对话产物目录之外）：\n"
+                    f"🔒 隐私模式已隐藏路径与文件名（大小：{fsize or '未知大小'}）\n"
+                    f"🆔 请求编号：`{req_id}`\n"
+                    f"👉 核对无误后请点击本消息卡片，或回复「确认发送 {req_id}」；回复「取消发送 {req_id}」可取消。"
+                ]
             return [
                 "⚠️ 附件发送确认（该文件位于当前项目与本对话产物目录之外）：\n"
                 f"📄 文件：{fname}" + (f" ({fsize})" if fsize else "") + "\n"
@@ -10917,7 +11830,10 @@ class AgyController:
             ]
 
         if send_ack:
-            send_ack(f"⏳ 收到！正在上传并发送文件：{fname} ({fsize})...")
+            if privacy_on:
+                send_ack("⏳ 收到！正在上传并发送文件（🔒 隐私模式已隐藏路径与文件名）...")
+            else:
+                send_ack(f"⏳ 收到！正在上传并发送文件：{fname} ({fsize})...")
         ok, detail = send_file_cb(fpath)
         if ok:
             remaining: list[tuple[int, dict[str, Any]]] = []
@@ -10927,6 +11843,7 @@ class AgyController:
                 s_state, s_loaded = load_file_card_snapshot(
                     str(source_card_task_id).strip(),
                     chat_key=chat_key,
+                    sender_userid=sender_userid,
                     max_age_sec=FILE_LIST_TTL_SEC,
                 )
                 if s_state == "ok" and isinstance(s_loaded, dict):
@@ -10956,7 +11873,7 @@ class AgyController:
                     if os.path.normcase(str(item_f.get("path") or "")) != norm_sent:
                         remaining.append((int(str(k_str)), dict(item_f)))
             else:
-                cache_state, scoped_files, _ = load_last_files_for_scope(conv_id=conv_id, chat_key=chat_key)
+                cache_state, scoped_files, _ = load_last_files_for_scope(conv_id=conv_id, chat_key=ukey)
                 if cache_state == "ok" and scoped_files:
                     for idx_f, item_f in enumerate(scoped_files, 1):
                         if os.path.normcase(str(item_f.get("path") or "")) != norm_sent:
@@ -10966,8 +11883,8 @@ class AgyController:
                 pid_for_card = str((get_conversation_meta(conv_id) or {}).get("project_id") or "").strip()
             post_card = _call_card_builder_compat(
                 build_post_file_send_card,
-                fname,
-                remaining,
+                "文件" if privacy_on else fname,
+                [] if privacy_on else remaining,
                 conv_id=conv_id,
                 project_id=pid_for_card,
                 optional_kwargs={
@@ -10976,7 +11893,7 @@ class AgyController:
                 },
             )
             post_tid = str((post_card or {}).get("task_id") or "").strip()
-            if post_tid and remaining:
+            if post_tid and remaining and not privacy_on:
                 save_file_card_snapshot(
                     post_tid,
                     _build_file_snapshot_items(remaining),
@@ -10984,9 +11901,14 @@ class AgyController:
                     cwd=cwd,
                     project_id=pid_for_card,
                     chat_key=chat_key,
+                    owner_userid=sender_userid,
                 )
             self._set_reply_card(chat_key, post_card)
+            if privacy_on:
+                return ["✅ 文件已发送（🔒 隐私模式已隐藏路径与文件名）。"]
             return [f"✅ {detail}\n📂 路径：{fpath}"]
+        if privacy_on:
+            return ["❌ 发送文件失败（🔒 隐私模式已隐藏路径与文件名）。"]
         return [f"❌ 发送文件失败（{fname}）：{detail}"]
 
     def _handle_send_file_request(
@@ -11003,10 +11925,13 @@ class AgyController:
         bound_proj: dict[str, str] | None = None,
         allow_viewed_file_ctx: bool = False,
         sender_userid: str = "",
+        chattype: str = "",
     ) -> list[str]:
         if not send_file_cb:
             return ["❌ 当前通道暂不支持直接传文件，请通过企业微信长连接发送「发文件 xxx」。"]
 
+        ukey = self._user_state_key(chat_key, sender_userid)
+        uid_clean = (sender_userid or "").strip()
         q = query.strip().strip("[]【】\"'`").strip()
         unsafe_reason = has_unsafe_windows_path_syntax(q)
         if unsafe_reason:
@@ -11021,22 +11946,32 @@ class AgyController:
         cfg_now = load_config()
         allow_outside = False if bound_proj is not None else bool(cfg_now.get("file_send_allow_outside_workspace", False))
 
-        # Handle "第1个文件" / "1号文件" / "1" strictly scoped to (chat_key, conv_id) with TTL check!
-        # If user just viewed another conversation's files via "2 文件" / "#conv_B 文件" / card without switching
-        # conversations, resolve against that exact viewed conversation rather than stale conv_A files!
+        # Handle "第1个文件" / "1号文件" / "1" strictly scoped to (ukey, conv_id) with TTL & identity verification!
         eff_conv_id = conv_id
         eff_cwd = cwd
         eff_proj_id = project_id
         m_ord = re.match(r"^(?:第\s*)?(\d{1,2})\s*(?:个|号|条)?\s*(?:文件|附件)?$", q)
-        if m_ord and allow_viewed_file_ctx:
+        vctx_valid: dict[str, Any] | None = None
+        vctx_expired = False
+        if m_ord:
+            now_sf = time.time()
             with self._state_lock:
-                vctx = self._files_view_ctx.get((chat_key or "").strip())
-            if isinstance(vctx, dict) and (time.time() - float(vctx.get("created_at") or 0.0)) <= FILE_LIST_TTL_SEC:
-                v_cid = str(vctx.get("conv_id") or "").strip()
-                if v_cid and v_cid != eff_conv_id:
-                    eff_conv_id = v_cid
-                    eff_cwd = str(vctx.get("cwd") or "").strip()
-                    eff_proj_id = str(vctx.get("project_id") or "").strip()
+                raw_vctx = self._files_view_ctx.get(ukey)
+                vctx_copy = dict(raw_vctx) if isinstance(raw_vctx, dict) else None
+            if isinstance(vctx_copy, dict):
+                v_owner = str(vctx_copy.get("owner_userid") or "").strip()
+                owner_ok = (not uid_clean) or (not v_owner) or (v_owner.lower() == uid_clean.lower())
+                if owner_ok:
+                    if (now_sf - float(vctx_copy.get("created_at") or 0.0)) > FILE_LIST_TTL_SEC:
+                        vctx_expired = True
+                    else:
+                        vctx_valid = vctx_copy
+                        if allow_viewed_file_ctx:
+                            v_cid = str(vctx_copy.get("conv_id") or "").strip()
+                            if v_cid and v_cid != eff_conv_id:
+                                eff_conv_id = v_cid
+                                eff_cwd = str(vctx_copy.get("cwd") or "").strip()
+                                eff_proj_id = str(vctx_copy.get("project_id") or "").strip()
 
         extra_dirs = self._collect_extra_dirs(eff_conv_id, eff_cwd, project_id=eff_proj_id)
         if bound_proj is not None:
@@ -11047,14 +11982,39 @@ class AgyController:
         chosen_entry: dict[str, Any] | None = None
         if m_ord:
             idx = int(m_ord.group(1))
-            cache_state, scoped_files, _ = load_last_files_for_scope(conv_id=eff_conv_id, chat_key=chat_key)
+            if vctx_expired:
+                return ["⚠️ 文件列表已过期或文件已变更（缓存已过期），请先回复「文件」刷新后再选。"]
+            cache_state, scoped_files, _ = load_last_files_for_scope(conv_id=eff_conv_id, chat_key=ukey)
             if cache_state == "ok":
-                if 1 <= idx <= len(scoped_files):
-                    chosen_entry = scoped_files[idx - 1]
+                snap_items = (
+                    vctx_valid.get("items_by_idx")
+                    if (
+                        isinstance(vctx_valid, dict)
+                        and str(vctx_valid.get("conv_id") or "").strip() == str(eff_conv_id or "").strip()
+                        and isinstance(vctx_valid.get("items_by_idx"), dict)
+                        and vctx_valid.get("items_by_idx")
+                    )
+                    else None
+                )
+                if isinstance(snap_items, dict):
+                    snap_ent = snap_items.get(str(idx))
+                    if not isinstance(snap_ent, dict):
+                        return [f"❌ 当前对话文件列表没有编号 [{idx}]（共 {len(snap_items)} 个），发「文件」重新查看。"]
+                    ok_id, _why_id = _verify_snapshot_file_identity(snap_ent)
+                    if not ok_id:
+                        return ["⚠️ 文件列表已过期或文件已变更，请先回复「文件」刷新后再选。"]
+                    chosen_entry = dict(snap_ent)
+                elif 1 <= idx <= len(scoped_files):
+                    cand_ent = dict(scoped_files[idx - 1])
+                    ok_id, _why_id = _verify_snapshot_file_identity(cand_ent)
+                    if not ok_id:
+                        return ["⚠️ 文件列表已过期或文件已变更，请先回复「文件」刷新后再选。"]
+                    chosen_entry = cand_ent
                 else:
                     return [f"❌ 当前对话文件列表没有编号 [{idx}]（共 {len(scoped_files)} 个），发「文件」重新查看。"]
-            elif cache_state in ("mismatch", "expired"):
-                reason_txt = "已切换到其他对话" if cache_state == "mismatch" else "文件列表缓存已过期"
+            elif cache_state == "expired":
+                return ["⚠️ 文件列表已过期或文件已变更（缓存已过期），请先回复「文件」刷新后再选。"]
+            elif cache_state == "mismatch":
                 refreshed = self._build_files_list_reply(
                     eff_conv_id,
                     eff_cwd,
@@ -11062,9 +12022,10 @@ class AgyController:
                     project_id=eff_proj_id,
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
+                    sender_userid=sender_userid,
                 )
                 return [
-                    f"⚠️ 检测到{reason_txt}，为防止误发旧对话的附件，已取消沿用旧编号 [{idx}]。\n"
+                    f"⚠️ 检测到已切换到其他对话，为防止误发旧对话的附件，已取消沿用旧编号 [{idx}]。\n"
                     f"已为你重新列出当前对话的文件，请核对路径后再回复编号：\n\n{refreshed}"
                 ]
             else:
@@ -11075,6 +12036,7 @@ class AgyController:
                     project_id=eff_proj_id,
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
+                    sender_userid=sender_userid,
                 )
                 return [
                     f"ℹ️ 当前对话尚未列出文件编号，请先核对下方文件列表路径后再回复编号：\n\n{refreshed}"
@@ -11106,15 +12068,17 @@ class AgyController:
             if len(matches) == 1:
                 chosen_entry = matches[0]
             else:
-                save_last_files(matches, conv_id=eff_conv_id, chat_key=chat_key)
-                save_last_list_mode("files", chat_key=chat_key)
-                with self._state_lock:
-                    self._files_view_ctx[(chat_key or "").strip()] = {
-                        "conv_id": eff_conv_id,
-                        "cwd": eff_cwd,
-                        "project_id": eff_proj_id,
-                        "created_at": time.time(),
-                    }
+                snap_matches = _build_file_snapshot_items(enumerate(matches, 1))
+                save_last_files(matches, conv_id=eff_conv_id, chat_key=ukey)
+                save_last_list_mode("files", chat_key=ukey)
+                self._store_files_view_ctx(
+                    chat_key,
+                    sender_userid=sender_userid,
+                    conv_id=eff_conv_id,
+                    cwd=eff_cwd,
+                    project_id=eff_proj_id,
+                    items_by_idx=snap_matches,
+                )
                 allow_multi_select = _advanced_cards_enabled(cfg_now) and len(matches) >= 2
                 disambig_card = _call_card_builder_compat(
                     build_files_list_card,
@@ -11128,11 +12092,12 @@ class AgyController:
                 if disambig_tid:
                     save_file_card_snapshot(
                         disambig_tid,
-                        _build_file_snapshot_items(enumerate(matches, 1)),
+                        snap_matches,
                         conv_id=eff_conv_id,
                         cwd=eff_cwd,
                         project_id=eff_proj_id,
                         chat_key=chat_key,
+                        owner_userid=sender_userid,
                     )
                 self._set_reply_card(chat_key, disambig_card)
                 lines = [f"🔎 找到 {len(matches)} 个匹配「{q}」的文件，请核对完整路径后回复数字发送：\n"]
@@ -11157,6 +12122,8 @@ class AgyController:
             bound_bot=bound_bot,
             bound_proj=bound_proj,
             sender_userid=sender_userid,
+            chattype=chattype,
+            file_identity=chosen_entry,
         )
 
     def _find_recent_desktop_conv(
@@ -11352,6 +12319,34 @@ class AgyController:
 
         return "", ""
 
+    @staticmethod
+    def _emit_target_resolved(
+        callback: Callable[[dict[str, Any]], None] | None,
+        *,
+        conv_id: str = "",
+        cli_conv_id: str = "",
+        project_id: str = "",
+        project_name: str = "",
+        title: str = "",
+        engine: str = "",
+        is_new_conv: bool = False,
+    ) -> None:
+        if not callable(callback):
+            return
+        payload = {
+            "conv_id": str(conv_id or "").strip(),
+            "cli_conv_id": str(cli_conv_id or "").strip(),
+            "project_id": str(project_id or "").strip(),
+            "project_name": str(project_name or "").strip(),
+            "title": str(title or "").strip(),
+            "engine": str(engine or "").strip(),
+            "is_new_conv": bool(is_new_conv),
+        }
+        try:
+            callback(payload)
+        except Exception:
+            pass
+
     def _run_cli_task(
         self,
         prompt: str,
@@ -11373,6 +12368,7 @@ class AgyController:
         staged_quoted_prefix: str = "",
         chattype: str = "",
         on_dispatch_verified: Callable[[], None] | None = None,
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         base_cfg = load_config()
         bound_bot, bound_proj = self._resolve_bound_bot_context(base_cfg, bot_id)
@@ -11458,6 +12454,24 @@ class AgyController:
             )
             if not active_cid and active_proj_name:
                 proj_name = active_proj_name
+            eff_cli_pid = active_proj_id or (
+                str(bound_proj.get("project_id") or "").strip() if bound_proj else ""
+            )
+            if not eff_cli_pid and eff_cwd_meta:
+                eff_cli_pid, _ = self._match_project_id_for_cwd(eff_cwd_meta, preferred_project_name=proj_name)
+            eff_cli_cid = str(get_cli_resume_id(active_cid) or "").strip() if active_cid else ""
+            self._emit_target_resolved(
+                on_target_resolved,
+                conv_id=active_cid,
+                cli_conv_id=eff_cli_cid,
+                project_id=eff_cli_pid,
+                project_name=proj_name,
+                title=conv_title if active_cid else "",
+                engine="cli",
+                is_new_conv=not bool(active_cid),
+            )
+            privacy_on_cli = bool(cfg.get("privacy_mode", False))
+            cid_tag_priv = f"#{active_cid[:8]}" if active_cid else "新会话"
             conv_disp = f"[{slot_num}] {conv_title}" if slot_num else "新对话"
             slot_lead = f"[{slot_num}] " if slot_num else ""
             fallback_line = (
@@ -11476,13 +12490,21 @@ class AgyController:
                 else ""
             )
             if send_ack:
-                send_ack(
-                    f"{slot_lead}📥 已收到，正在启动后台 CLI...\n"
-                    f"📁 项目：{proj_name}\n"
-                    f"💬 对话：{conv_disp}\n"
-                    f"{ctx_line_cli}"
-                    f"📋 你的要求：{clean_disp[:120]}{fallback_line}"
-                )
+                if privacy_on_cli:
+                    send_ack(
+                        f"{slot_lead}📥 已收到，正在启动后台 CLI...\n"
+                        f"🆔 会话：{cid_tag_priv}\n"
+                        f"{ctx_line_cli}"
+                        "🔒 隐私模式已隐藏项目名、标题与指令详情。"
+                    )
+                else:
+                    send_ack(
+                        f"{slot_lead}📥 已收到，正在启动后台 CLI...\n"
+                        f"📁 项目：{proj_name}\n"
+                        f"💬 对话：{conv_disp}\n"
+                        f"{ctx_line_cli}"
+                        f"📋 你的要求：{clean_disp[:120]}{fallback_line}"
+                    )
 
             started_once = False
 
@@ -11498,11 +12520,18 @@ class AgyController:
                         pass
                 if send_ack:
                     try:
-                        send_ack(
-                            f"{slot_lead}⏳ 执行中（后台 CLI）\n"
-                            f"📁 项目：{proj_name}\n"
-                            f"💬 对话：{conv_disp}"
-                        )
+                        if privacy_on_cli:
+                            send_ack(
+                                f"{slot_lead}⏳ 执行中（后台 CLI）\n"
+                                f"🆔 会话：{cid_tag_priv}\n"
+                                "🔒 隐私模式已隐藏项目名与标题。"
+                            )
+                        else:
+                            send_ack(
+                                f"{slot_lead}⏳ 执行中（后台 CLI）\n"
+                                f"📁 项目：{proj_name}\n"
+                                f"💬 对话：{conv_disp}"
+                            )
                     except Exception:
                         pass
 
@@ -11517,6 +12546,8 @@ class AgyController:
                 chat_key=chat_key,
                 chattype=chattype,
                 on_process_started=_on_proc_started,
+                on_target_resolved=on_target_resolved,
+                _target_already_emitted=True,
             )
         finally:
             self._run_lock.release()
@@ -11532,6 +12563,8 @@ class AgyController:
         chat_key: str = "",
         consume_staged_media: bool = True,
         chattype: str = "",
+        expected_media_batch_id: str = "",
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         """Handle natural Chinese messages and optional slash commands cleanly."""
         text = (raw_text or "").strip()
@@ -11858,6 +12891,7 @@ class AgyController:
                 sender_userid=sender_userid,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                checklist_mode=True,
             )
             self._set_reply_card(chat_key, prog_card)
             return [prog_text]
@@ -12137,6 +13171,12 @@ class AgyController:
                     "/card_file_send",
                     "/send_newfile",
                     "/clear_unread_snap",
+                    "/replay_unread_snap",
+                    "/unread_resend_unsent",
+                    "/unread_resend_all",
+                    "/unread_verify",
+                    "/unread_ack",
+                    "/history_more",
                     "/pend_open",
                     "/task_stop",
                     "/peek_detail",
@@ -12199,6 +13239,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id or str(popped_task.get("expected_media_batch_id") or ""),
+                        on_target_resolved=on_target_resolved,
                     )
 
                 # stage == "pick_project"
@@ -12239,6 +13281,8 @@ class AgyController:
                                     chat_key=chat_key,
                                     consume_staged_media=consume_staged_media,
                                     chattype=chattype,
+                                    expected_media_batch_id=expected_media_batch_id or str(popped_pt.get("expected_media_batch_id") or ""),
+                                    on_target_resolved=on_target_resolved,
                                 )
                             return [
                                 self._select_project_for_new_task(
@@ -12277,6 +13321,8 @@ class AgyController:
                             chat_key=chat_key,
                             consume_staged_media=consume_staged_media,
                             chattype=chattype,
+                            expected_media_batch_id=expected_media_batch_id or str(popped_pt2.get("expected_media_batch_id") or ""),
+                            on_target_resolved=on_target_resolved,
                         )
                     return [
                         self._select_project_for_new_task(
@@ -12407,6 +13453,8 @@ class AgyController:
                             bot_id=bot_id,
                             consume_staged_media=consume_staged_media,
                             chattype=chattype,
+                            expected_media_batch_id=expected_media_batch_id or str(popped_route.get("expected_media_batch_id") or ""),
+                            on_target_resolved=on_target_resolved,
                         )
 
                     same_proj_default = (not r_pid) or (r_pid == str(popped_route.get("default_proj_id") or "").strip())
@@ -12465,6 +13513,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id or str(popped_route.get("expected_media_batch_id") or ""),
+                        on_target_resolved=on_target_resolved,
                     )
                 return [
                     f"❌ 请输入 1~{len(cands)} 之间的数字选择目标对话，回复「新开」开新对话，或回复「取消」放弃。"
@@ -12514,6 +13564,8 @@ class AgyController:
                     chat_key=chat_key,
                     consume_staged_media=consume_staged_media,
                     chattype=chattype,
+                    expected_media_batch_id=expected_media_batch_id or str(popped_route.get("expected_media_batch_id") or ""),
+                    on_target_resolved=on_target_resolved,
                 )
 
             # Any other command or fresh text clears stale pending confirmation
@@ -12586,6 +13638,263 @@ class AgyController:
             if isinstance(res_cu.get("refreshed_card"), dict):
                 self._set_reply_card(chat_key, res_cu["refreshed_card"])
             return [str(res_cu.get("reply") or "已完成未读清理检查。")]
+
+        # Issue 8C: Snapshot-scoped replay unread card callback (`/replay_unread_snap <snap_id> [task_id]`)
+        if low == "/replay_unread_snap" or low.startswith("/replay_unread_snap "):
+            parts_ru = text[len("/replay_unread_snap"):].strip().split()
+            snap_tok_ru = parts_ru[0].strip() if len(parts_ru) >= 1 else ""
+            tid_ru = parts_ru[1].strip() if len(parts_ru) >= 2 else ""
+            res_ru = self.replay_unread_snapshot(
+                "" if snap_tok_ru == "_" else snap_tok_ru,
+                chat_key=chat_key,
+                raw_chat_key=raw_chat_key,
+                bot_id=bot_id,
+                task_id=tid_ru,
+                sender_userid=sender_userid,
+            )
+            if isinstance(res_ru.get("refreshed_card"), dict):
+                self._set_reply_card(chat_key, res_ru["refreshed_card"])
+            replies_ru = res_ru.get("replies")
+            if isinstance(replies_ru, list) and replies_ru:
+                return [str(x) for x in replies_ru]
+            return [str(res_ru.get("reply") or "已完成未读补发检查。")]
+
+        # Issue 8D: Task result delivery card actions (`/unread_resend_unsent`, `/unread_resend_all`, `/unread_verify`, `/unread_ack`)
+        if low.startswith(("/unread_resend_unsent ", "/unread_resend_all ", "/unread_verify ", "/unread_ack ")) or low in (
+            "/unread_resend_unsent",
+            "/unread_resend_all",
+            "/unread_verify",
+            "/unread_ack",
+        ):
+            u_parts = text.split(None, 1)
+            u_verb = u_parts[0].strip().lower()
+            u_item_id = u_parts[1].strip() if len(u_parts) >= 2 else ""
+            if not u_item_id:
+                return ["⚠️ 缺少记录编号，请发「未读」查看待补发列表。"]
+            eff_bid_u = (bot_id or "").strip() or (str(cfg.get("wecom_bot_id") or "").strip() if raw_chat_key else "")
+            scoped_u, _ = filter_wecom_undelivered_for_chat(
+                load_wecom_undelivered(),
+                chat_key=raw_chat_key,
+                bot_id=eff_bid_u,
+            )
+            matched_u = next(
+                (x for x in scoped_u if isinstance(x, dict) and str(x.get("id") or "").strip() == u_item_id),
+                None,
+            )
+            if not isinstance(matched_u, dict):
+                return ["ℹ️ 该结果记录已处理或不在当前会话待补发队列中。"]
+
+            if u_verb == "/unread_ack":
+                remove_wecom_undelivered({u_item_id})
+                return ["✅ 已确认收到该结果，已从待补发队列移除。"]
+
+            if u_verb == "/unread_verify":
+                v_card, v_txt, _v_stats = self._build_delivery_card_and_verify_text(
+                    matched_u, cfg, verify_mode=True
+                )
+                self._set_reply_card(chat_key, v_card)
+                return [v_txt]
+
+            if u_verb == "/unread_resend_unsent":
+                v_card, v_txt, u_stats = self._build_delivery_card_and_verify_text(
+                    matched_u, cfg, verify_mode=True
+                )
+                has_unsent = int(u_stats.get("unsent") or 0) > 0 or (
+                    not (matched_u.get("chunk_states")) and str(matched_u.get("delivery_state") or "unsent").lower() == "unsent"
+                )
+                if not has_unsent:
+                    if int(u_stats.get("unconfirmed") or 0) > 0:
+                        self._set_reply_card(chat_key, v_card)
+                        return [
+                            f"ℹ️ 该结果没有「未发送」分段，但有 {u_stats['unconfirmed']} 段处于「发送未确认（可能已送达）」状态，为防重复未自动重发。\n\n{v_txt}"
+                        ]
+                    self._set_reply_card(chat_key, v_card)
+                    return ["✅ 该结果各分段均已确认送达，无需补发（可点「我已收到」清理队列）。"]
+                prior_st_u = str(matched_u.get("delivery_state") or "unsent").lower()
+                claimed_u, skipped_u = claim_wecom_undelivered_for_sending([u_item_id])
+                if skipped_u or not claimed_u:
+                    return ["⏳ 该结果正在补发中，请等待回执确认，避免重复发送。"]
+                ci_u = claimed_u[0]
+                ci_u["_replay_mode"] = "unsent_only"
+                ci_u["_prior_state"] = prior_st_u
+                full_txt_u, _chunks_u, _rs_u, priv_u = render_undelivered_item_for_send(ci_u, cfg)
+                if priv_u:
+                    ci_u["privacy_mode"] = True
+                self._register_replay_batch(chat_key, [ci_u])
+                return split_chunks(
+                    f"📬 正在补发未发送分段（{ci_u.get('timestamp', '')}）：\n\n{full_txt_u}",
+                    max_len=1500,
+                )
+
+            # `/unread_resend_all`
+            prior_st_all = str(matched_u.get("delivery_state") or "unsent").lower()
+            claimed_all, skipped_all = claim_wecom_undelivered_for_sending([u_item_id])
+            if skipped_all or not claimed_all:
+                return ["⏳ 该结果正在补发中，请等待回执确认，避免重复发送。"]
+            ci_all = claimed_all[0]
+            ci_all["_replay_mode"] = "all_pending"
+            ci_all["_prior_state"] = prior_st_all
+            full_txt_all, _chunks_all, _rs_all, priv_all = render_undelivered_item_for_send(ci_all, cfg)
+            if priv_all:
+                ci_all["privacy_mode"] = True
+            self._register_replay_batch(chat_key, [ci_all])
+            dup_warn_all = "⚠️ 本次将重发所有待确认/未发分段；如手机此前已收到未确认分段，可能会产生重复消息。\n\n"
+            return split_chunks(
+                f"{dup_warn_all}📬 正在重发该任务结果（{ci_all.get('timestamp', '')}）：\n\n{full_txt_all}",
+                max_len=1500,
+            )
+
+        # Issue 11A: Card-scoped conversation history pagination (`/history_more <tid|_> [sid]`)
+        if low == "/history_more" or low.startswith("/history_more "):
+            hm_parts = text[len("/history_more"):].strip().split()
+            hm_tid = hm_parts[0].strip() if len(hm_parts) >= 1 else ""
+            hm_sid = hm_parts[1].strip() if len(hm_parts) >= 2 else ""
+            base_k_hm = self._base_chat_key(chat_key)
+            uid_hm = (sender_userid or "").strip()
+            now_hm = time.time()
+
+            hm_rec: dict[str, Any] | None = None
+            hm_owner_denied = False
+            if hm_tid and hm_tid != "_":
+                with self._pages_lock:
+                    for old_tid, old_rec in list(self._earlier_pages_by_card.items()):
+                        if not isinstance(old_rec, dict) or (now_hm - float(old_rec.get("created_at") or 0.0)) > 1800.0:
+                            self._earlier_pages_by_card.pop(old_tid, None)
+                    cand_hm = self._earlier_pages_by_card.get(hm_tid)
+                    if isinstance(cand_hm, dict):
+                        rec_ck = self._base_chat_key(str(cand_hm.get("chat_key") or ""))
+                        ck_ok = (not rec_ck) or (not base_k_hm) or (rec_ck == base_k_hm)
+                        rec_owner = str(cand_hm.get("owner_userid") or "").strip()
+                        if uid_hm and rec_owner and rec_owner.lower() != uid_hm.lower() and ukey != base_k_hm:
+                            hm_owner_denied = True
+                        else:
+                            rec_cid = str(cand_hm.get("conv_id") or "").strip()
+                            sid_ok = (not hm_sid) or (not rec_cid) or rec_cid.lower().startswith(hm_sid.lower())
+                            if ck_ok and sid_ok:
+                                hm_rec = dict(cand_hm)
+                                hm_rec["pages"] = list(cand_hm.get("pages") or [])
+            if hm_owner_denied:
+                return ["⚠️ 该分页卡片由其他成员打开，仅发起人可操作。"]
+
+            if isinstance(hm_rec, dict):
+                full_cid_hm = str(hm_rec.get("conv_id") or "").strip()
+                p_id_hm = str(hm_rec.get("project_id") or "").strip()
+                p_name_hm = str(hm_rec.get("proj_name") or "").strip()
+                c_title_hm = str(hm_rec.get("conv_title") or "").strip()
+                if bound_bot and bound_proj and full_cid_hm and not self._is_in_bound_project(
+                    bound_proj,
+                    project_id=p_id_hm,
+                    conv_id=full_cid_hm,
+                ):
+                    return [self._cross_project_block_reply(bound_bot, bound_proj, f"会话 #{full_cid_hm[:8]}")]
+                pages_hm = list(hm_rec.get("pages") or [])
+                cur_idx_hm = int(hm_rec.get("next_idx") or 0)
+                if 0 <= cur_idx_hm < len(pages_hm):
+                    page_txt_hm = pages_hm[cur_idx_hm]
+                    next_idx_hm = cur_idx_hm + 1
+                    left_hm = len(pages_hm) - next_idx_hm
+                    next_card_hm = (
+                        _call_card_builder_compat(
+                            build_conv_followup_card,
+                            full_cid_hm,
+                            workspace_name=p_name_hm,
+                            conv_title=c_title_hm,
+                            project_id=p_id_hm,
+                            exclude_action="conv_detail",
+                            remain_pages=left_hm,
+                            optional_kwargs={
+                                "foreground_banner": str(hm_rec.get("foreground_banner") or ""),
+                                "is_foreground": bool(hm_rec.get("is_foreground", False)),
+                                "is_backgrounded": bool(hm_rec.get("is_backgrounded", False)),
+                                "read_only": bool(hm_rec.get("read_only", False)),
+                            },
+                        )
+                        if full_cid_hm
+                        else (build_earlier_pages_card(left_hm, conv_id=full_cid_hm, project_id=p_id_hm) if left_hm > 0 else None)
+                    )
+                    next_tid_hm = str((next_card_hm or {}).get("task_id") or "").strip()
+                    next_state_hm = dict(hm_rec)
+                    next_state_hm["next_idx"] = next_idx_hm
+                    next_state_hm["created_at"] = now_hm
+                    with self._pages_lock:
+                        if hm_tid in self._earlier_pages_by_card and isinstance(self._earlier_pages_by_card[hm_tid], dict):
+                            self._earlier_pages_by_card[hm_tid]["next_idx"] = next_idx_hm
+                        if left_hm > 0 and next_tid_hm:
+                            self._earlier_pages_by_card[next_tid_hm] = dict(next_state_hm)
+                            while len(self._earlier_pages_by_card) > 60:
+                                oldest_t = min(
+                                    self._earlier_pages_by_card.keys(),
+                                    key=lambda k: float(self._earlier_pages_by_card[k].get("created_at") or 0.0),
+                                )
+                                self._earlier_pages_by_card.pop(oldest_t, None)
+                        self._earlier_pages_by_member[ukey] = dict(next_state_hm)
+                    self._set_reply_card(chat_key, next_card_hm)
+                    tail_hm = (
+                        f"\n\n━━━━━━━━━━━━━━━━\n📌 还有 {left_hm} 批更早内容，继续点击「看更早记录」或回复「看更早」查看。"
+                        if left_hm > 0
+                        else "\n\n━━━━━━━━━━━━━━━━\n✅ 以上就是该对话从第 1 轮起的全部完整内容！"
+                    )
+                    return [f"📜 更早对话记录（#{full_cid_hm[:8]}）：\n\n{page_txt_hm}{tail_hm}"]
+                return ["✅ 该对话的全部内容已经展示完毕，没有更早的未读片段了。"]
+
+            # Expired/missing snapshot: NEVER serve another conversation's history — reload ONLY original `hm_sid`!
+            if hm_sid:
+                chosen_hm = self._resolve_conv_by_prefix(hm_sid)
+                if not chosen_hm:
+                    return [f"⚠️ 原分页已过期，且未找到会话 #{hm_sid}，请发「列表」重新选择对话。"]
+                hm_cid = str(chosen_hm.get("id") or "").strip()
+                hm_pid = str(chosen_hm.get("project_id") or "").strip()
+                hm_ws = str(chosen_hm.get("workspace_path") or "").strip()
+                hm_pname = str(chosen_hm.get("project_name") or "").strip()
+                if bound_bot and bound_proj and not self._is_in_bound_project(
+                    bound_proj,
+                    project_id=hm_pid,
+                    workspace_path=hm_ws,
+                    project_name=hm_pname,
+                    conv_id=hm_cid,
+                ):
+                    return [self._cross_project_block_reply(bound_bot, bound_proj, f"会话 #{hm_sid}")]
+                cur_fg_hm = str(sel.get("remote_conv_id") or "").strip()
+                is_fg_hm = bool(hm_cid and hm_cid == cur_fg_hm)
+                fsk_hm = self._focus_scope_key(chat_key, bot_id, sender_userid, cfg)
+                is_bg_hm = is_conv_backgrounded(hm_cid, scope_key=fsk_hm, bot_id=bot_id) or is_conv_backgrounded(
+                    hm_cid, bot_id=bot_id
+                )
+                fg_rem_hm = (
+                    self._format_foreground_reminder(
+                        scoped_cfg,
+                        chat_key=chat_key,
+                        bot_id=bot_id,
+                        sender_userid=sender_userid,
+                        bound_bot=bound_bot,
+                        bound_proj=bound_proj,
+                        viewed_conv_id=hm_cid,
+                        privacy_mode=bool(cfg.get("privacy_mode", False)),
+                    )
+                    if not is_fg_hm
+                    else ""
+                )
+                p_nm_r, c_tt_r, sn_r = self._resolve_target_meta(
+                    hm_cid,
+                    hm_ws,
+                    use_global_slot=(bound_bot is None),
+                    bound_proj=bound_proj,
+                )
+                reloaded_txt = self._format_conversation_detail(
+                    hm_cid,
+                    p_nm_r,
+                    c_tt_r,
+                    sn_r,
+                    chat_key=chat_key,
+                    foreground_banner=fg_rem_hm,
+                    is_foreground=is_fg_hm,
+                    is_backgrounded=is_bg_hm,
+                    read_only=not bool(cfg.get("remote_control_enabled", True)),
+                    peek_only=not is_fg_hm,
+                    sender_userid=sender_userid,
+                )
+                return [f"ℹ️ 原分页已过期，已为你重新加载该对话最新记录。\n\n{reloaded_txt}"]
+            return ["⚠️ 原分页已过期，请发「看内容」或「列表」重新打开对话。"]
 
         # UX 1: Pending inbox open-item callback (`/pend_open <item_key>`)
         if low == "/pend_open" or low.startswith("/pend_open "):
@@ -12662,6 +13971,25 @@ class AgyController:
                     )
                 return ["这道题已失效，请查看当前问题"]
             if p_kind == "undeliv":
+                if p_val:
+                    eff_bid_po = (bot_id or "").strip() or (
+                        str(cfg.get("wecom_bot_id") or "").strip() if raw_chat_key else ""
+                    )
+                    scoped_po, _ = filter_wecom_undelivered_for_chat(
+                        load_wecom_undelivered(),
+                        chat_key=raw_chat_key,
+                        bot_id=eff_bid_po,
+                    )
+                    found_u = next(
+                        (x for x in scoped_po if isinstance(x, dict) and str(x.get("id") or "").strip() == p_val),
+                        None,
+                    )
+                    if isinstance(found_u, dict):
+                        d_card, d_txt, _d_stats = self._build_delivery_card_and_verify_text(
+                            found_u, cfg, verify_mode=False
+                        )
+                        self._set_reply_card(chat_key, d_card)
+                        return [d_txt]
                 return self.handle_incoming_text(
                     "未读",
                     send_ack=send_ack,
@@ -12717,13 +14045,24 @@ class AgyController:
                     return ["⚠️ 该附件确认由其他成员发起，仅发起人可操作。"]
                 self._set_reply_card(
                     chat_key,
-                    build_file_confirm_card(
+                    _call_card_builder_compat(
+                        build_file_confirm_card,
                         str(pf_o.get("name") or "文件"),
                         str(pf_o.get("size_text") or ""),
                         str(pf_o.get("path") or ""),
                         req_id=p_val,
+                        optional_kwargs={
+                            "is_group": bool(pf_o.get("is_group", False)),
+                            "target_label": str(pf_o.get("target_label") or ""),
+                            "project_label": str(pf_o.get("project_label") or ""),
+                            "conv_id": str(pf_o.get("conv_id") or ""),
+                            "privacy_mode": privacy_on_po,
+                            "allow_reselect": bool(pf_o.get("is_group", False)),
+                        },
                     ),
                 )
+                if privacy_on_po:
+                    return [f"📎 请点击下方卡片确认是否发送文件（请求编号：`{p_val}`，🔒 隐私模式已隐藏路径与文件名）"]
                 return [f"📎 请点击下方卡片确认是否发送文件：{pf_o.get('name', p_val)}"]
             if p_kind == "retry" and p_val:
                 uid_po = (sender_userid or "").strip()
@@ -12740,9 +14079,16 @@ class AgyController:
                 pmr_owner = str(pmr_o.get("owner_userid") or "").strip()
                 if uid_po and pmr_owner and pmr_owner.lower() != uid_po.lower():
                     return ["⚠️ 该重试请求由其他成员发起，仅发起人可操作。"]
-                rc_retry = build_manual_retry_card("待人工确认重试", str(pmr_o.get("prompt") or "")[:100], req_id=p_val)
+                rc_retry = build_manual_retry_card(
+                    "待人工确认重试",
+                    str(pmr_o.get("prompt") or "")[:100],
+                    req_id=p_val,
+                    privacy_mode=privacy_on_po,
+                )
                 self._bind_manual_retry_card_task_id(p_val, str(rc_retry.get("task_id") or ""))
                 self._set_reply_card(chat_key, rc_retry)
+                if privacy_on_po:
+                    return [f"🔁 请点击下方卡片选择「重试桌面」或「改用 CLI」处理任务（请求编号：`{p_val}`，隐私模式已隐藏详情）。"]
                 return [f"🔁 请点击下方卡片选择「重试桌面」或「改用 CLI」处理任务：{str(pmr_o.get('title') or p_val)[:40]}"]
             return ["ℹ️ 该待办事项已失效或不支持直接打开，请发「待我处理」刷新列表。"]
 
@@ -12851,7 +14197,7 @@ class AgyController:
                 return [f"☀️ 已将对话 `#{fg_target_cid[:8]}` 移出后台，恢复正常推送通知。"]
             return [f"ℹ️ 对话 `#{fg_target_cid[:8]}` 当前不在后台任务列表中。"]
 
-        # Pending external-file confirmation commands (strict per-request ID + owner_userid binding!)
+        # Pending external-file & group-file confirmation commands (strict per-request ID + owner_userid + identity binding!)
         m_fconf_yes = re.match(r"^(?:/fconfirm_yes|确认发送|确认发文件|确认传文件)(?:\s+(fc_[0-9a-fA-F]{6,20}))?$", text.strip(_STRIP_PUNCT_CHARS), re.IGNORECASE)
         if m_fconf_yes:
             req_id_arg = str(m_fconf_yes.group(1) or "").strip()
@@ -12870,9 +14216,10 @@ class AgyController:
                             owner_denied_fc = True
                         else:
                             pending_f = self._pending_file_confirm_by_id.pop(req_id_arg, None)
-                            cur_latest = self._pending_file_confirm.get(chat_key)
-                            if isinstance(cur_latest, dict) and cur_latest.get("req_id") == req_id_arg:
-                                self._pending_file_confirm.pop(chat_key, None)
+                            for k_fc_clean in (ukey, chat_key):
+                                cur_latest = self._pending_file_confirm.get(k_fc_clean)
+                                if isinstance(cur_latest, dict) and cur_latest.get("req_id") == req_id_arg:
+                                    self._pending_file_confirm.pop(k_fc_clean, None)
                 else:
                     act_list = self._active_file_confirms_for_chat_unlocked(chat_key, now_fc)
                     own_list = [
@@ -12885,37 +14232,50 @@ class AgyController:
                     elif len(own_list) == 1:
                         only_rid = str(own_list[0].get("req_id") or "")
                         pending_f = self._pending_file_confirm_by_id.pop(only_rid, None)
-                        cur_latest = self._pending_file_confirm.get(chat_key)
-                        if isinstance(cur_latest, dict) and cur_latest.get("req_id") == only_rid:
-                            self._pending_file_confirm.pop(chat_key, None)
+                        for k_fc_clean in (ukey, chat_key):
+                            cur_latest = self._pending_file_confirm.get(k_fc_clean)
+                            if isinstance(cur_latest, dict) and cur_latest.get("req_id") == only_rid:
+                                self._pending_file_confirm.pop(k_fc_clean, None)
                     elif len(own_list) > 1:
                         multi_pending = list(own_list)
                     else:
-                        leg_fc = self._pending_file_confirm.get(chat_key)
+                        leg_fc = self._pending_file_confirm.get(ukey)
+                        leg_key = ukey
+                        if leg_fc is None and ukey == chat_key:
+                            leg_fc = self._pending_file_confirm.get(chat_key)
+                            leg_key = chat_key
                         if isinstance(leg_fc, dict):
                             leg_owner = str(leg_fc.get("owner_userid") or "").strip()
                             if uid_fc and leg_owner and leg_owner.lower() != uid_fc.lower():
                                 owner_denied_fc = True
                             else:
-                                pending_f = self._pending_file_confirm.pop(chat_key, None)
+                                pending_f = self._pending_file_confirm.pop(leg_key, None)
             if owner_denied_fc:
                 return ["⚠️ 该附件发送确认由其他成员发起，仅发起人可操作。"]
             if multi_pending:
                 lines_mc = ["⚠️ 当前有多个待确认的附件请求，请点击对应文件的确认卡片，或回复带编号的确认指令："]
                 for it_mc in multi_pending:
-                    lines_mc.append(f"• `{it_mc['req_id']}` · {it_mc['name']} ({it_mc['path']})")
+                    if bool(cfg.get("privacy_mode", False)):
+                        lines_mc.append(f"• `{it_mc['req_id']}` · 待确认附件")
+                    else:
+                        lines_mc.append(f"• `{it_mc['req_id']}` · {it_mc['name']} ({it_mc['path']})")
                 lines_mc.append(f"\n👉 例如回复：`确认发送 {multi_pending[0]['req_id']}`")
                 return ["\n".join(lines_mc)]
             if not pending_f:
                 return ["ℹ️ 该附件发送确认已过期或已处理，不会重复发送。"]
             if now_fc - float(pending_f.get("created_at") or 0) > 600:
                 return ["⚠️ 该附件发送确认已超时（超过 10 分钟），请重新发送「发文件 ...」确认路径。"]
+            file_ident_fc = pending_f.get("file_identity")
+            if isinstance(file_ident_fc, dict) and file_ident_fc.get("path"):
+                ok_id_fc, _why_fc = _verify_snapshot_file_identity(file_ident_fc)
+                if not ok_id_fc:
+                    return ["⚠️ 原文件已变更或不存在，已取消发送，请先回复「文件」刷新后再选。"]
             if not send_file_cb:
                 return ["❌ 当前通道不支持直接传文件。"]
             return self._send_validated_file(
-                fpath=str(pending_f["path"]),
-                fname=str(pending_f["name"]),
-                fsize=str(pending_f.get("size_text") or ""),
+                fpath=str(pending_f.get("path") or pending_f.get("fpath") or ""),
+                fname=str(pending_f.get("name") or pending_f.get("fname") or ""),
+                fsize=str(pending_f.get("size_text") or pending_f.get("fsize") or ""),
                 conv_id=str(pending_f.get("conv_id") or ""),
                 cwd=str(pending_f.get("cwd") or ""),
                 project_id=str(pending_f.get("project_id") or ""),
@@ -12926,6 +14286,7 @@ class AgyController:
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
                 sender_userid=sender_userid,
+                chattype=str(chattype or pending_f.get("chattype") or ""),
             )
 
         m_fconf_no = re.match(r"^(?:/fconfirm_no|取消发送|取消发文件|取消传文件)(?:\s+(fc_[0-9a-fA-F]{6,20}))?$", text.strip(_STRIP_PUNCT_CHARS), re.IGNORECASE)
@@ -12941,9 +14302,12 @@ class AgyController:
                         if uid_fc and c_owner and c_owner.lower() != uid_fc.lower():
                             return ["⚠️ 该附件发送确认由其他成员发起，仅发起人可操作。"]
                         self._pending_file_confirm_by_id.pop(req_id_arg, None)
-                        cur_latest = self._pending_file_confirm.get(chat_key)
-                        if isinstance(cur_latest, dict) and cur_latest.get("req_id") == req_id_arg:
-                            self._pending_file_confirm.pop(chat_key, None)
+                        for k_fc_clean in (ukey, chat_key):
+                            cur_latest = self._pending_file_confirm.get(k_fc_clean)
+                            if isinstance(cur_latest, dict) and cur_latest.get("req_id") == req_id_arg:
+                                self._pending_file_confirm.pop(k_fc_clean, None)
+                        if bool(cfg.get("privacy_mode", False)):
+                            return ["✅ 已取消该附件的发送请求。"]
                         return [f"✅ 已取消附件「{cand.get('name', req_id_arg)}」的发送请求。"]
                     return ["ℹ️ 该附件发送确认已过期或已处理。"]
                 act_list = self._active_file_confirms_for_chat_unlocked(chat_key)
@@ -12958,13 +14322,14 @@ class AgyController:
                 for pf_x in own_list:
                     self._pending_file_confirm_by_id.pop(str(pf_x.get("req_id") or ""), None)
                     removed_cnt += 1
-                cur_latest = self._pending_file_confirm.get(chat_key)
-                if isinstance(cur_latest, dict):
-                    l_owner = str(cur_latest.get("owner_userid") or "").strip()
-                    if (not uid_fc) or (not l_owner) or l_owner.lower() == uid_fc.lower():
-                        self._pending_file_confirm.pop(chat_key, None)
-                        if removed_cnt == 0:
-                            removed_cnt = 1
+                for k_fc_clean in (ukey, chat_key):
+                    cur_latest = self._pending_file_confirm.get(k_fc_clean)
+                    if isinstance(cur_latest, dict):
+                        l_owner = str(cur_latest.get("owner_userid") or "").strip()
+                        if (not uid_fc) or (not l_owner) or l_owner.lower() == uid_fc.lower():
+                            self._pending_file_confirm.pop(k_fc_clean, None)
+                            if removed_cnt == 0:
+                                removed_cnt = 1
             return [f"✅ 已取消 {removed_cnt} 项待确认附件发送。" if removed_cnt else "当前没有待确认发送的附件。"]
 
         # Immutable file card snapshot send (`/card_file_send <card_task_id> <idx>`)
@@ -12987,8 +14352,11 @@ class AgyController:
             snap_state, snap_rec = load_file_card_snapshot(
                 cfs_tid,
                 chat_key=chat_key,
+                sender_userid=sender_userid,
                 max_age_sec=FILE_LIST_TTL_SEC,
             )
+            if snap_state == "owner_mismatch":
+                return ["⚠️ 该文件列表由其他成员打开，请自己发送「文件」查看。"]
             if snap_state != "ok" or not isinstance(snap_rec, dict):
                 return _stale_card_file_reply(active_cid)
             snap_cid = str(snap_rec.get("conv_id") or "").strip()
@@ -13021,6 +14389,9 @@ class AgyController:
                 bound_proj=bound_proj,
                 source_card_task_id=cfs_tid,
                 source_snapshot=snap_rec,
+                sender_userid=sender_userid,
+                chattype=chattype,
+                file_identity=entry_cfs,
             )
 
         # Bug 1: Strictly snapshot-bound single-artifact direct send (`/send_newfile <card_task_id>` or `#sid /send_newfile <tid>`)
@@ -13047,8 +14418,11 @@ class AgyController:
                 conv_id=eff_conv_id,
                 bot_id=bot_id,
                 kind="send_newfile",
+                sender_userid=sender_userid,
                 max_age_sec=FILE_LIST_TTL_SEC,
             )
+            if snap_state == "owner_mismatch":
+                return ["⚠️ 该文件列表由其他成员打开，请自己发送「文件」查看。"]
             if snap_state != "ok" or not isinstance(snap_rec, dict):
                 return _stale_newfile_reply(eff_conv_id)
 
@@ -13147,6 +14521,8 @@ class AgyController:
                 source_card_task_id=snap_tid,
                 source_snapshot=snap_rec,
                 sender_userid=sender_userid,
+                chattype=chattype,
+                file_identity=entry_nf,
             )
 
         # Related-file picker multi-select vote submit (`/fpick_apply 1,2 [@card:<tid>]` or `#sid /fpick_apply ...`)
@@ -13239,6 +14615,7 @@ class AgyController:
                 project_id=active_proj_id,
                 chat_key=chat_key,
                 sender_userid=sender_userid,
+                chattype=chattype,
                 send_file_cb=send_file_cb,
                 send_ack=send_ack,
                 bound_bot=bound_bot,
@@ -13259,6 +14636,7 @@ class AgyController:
                 project_id=active_proj_id,
                 chat_key=chat_key,
                 sender_userid=sender_userid,
+                chattype=chattype,
                 send_file_cb=send_file_cb,
                 send_ack=send_ack,
                 bound_bot=bound_bot,
@@ -13309,6 +14687,8 @@ class AgyController:
                 chat_key=chat_key,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                chattype=chattype,
+                on_target_resolved=on_target_resolved,
             )
 
         # Plan 2: Multi-select file batch send callback (`/vfiles_send 1,3,5 [@card:<tid>]` or `#sid /vfiles_send ...`)
@@ -13341,8 +14721,11 @@ class AgyController:
                 v_state, v_snap = load_file_card_snapshot(
                     vfiles_card_tid,
                     chat_key=chat_key,
+                    sender_userid=sender_userid,
                     max_age_sec=FILE_LIST_TTL_SEC,
                 )
+                if v_state == "owner_mismatch":
+                    return ["⚠️ 该文件列表由其他成员打开，请自己发送「文件」查看。"]
                 if v_state != "ok" or not isinstance(v_snap, dict):
                     return ["⚠️ 多选文件列表已更新或过期，未发送文件。请重新回复「多选文件」获取最新列表。"]
                 v_snap_cid = str(v_snap.get("conv_id") or "").strip()
@@ -13375,6 +14758,9 @@ class AgyController:
                         bound_proj=bound_proj,
                         source_card_task_id=vfiles_card_tid,
                         source_snapshot=v_snap,
+                        sender_userid=sender_userid,
+                        chattype=chattype,
+                        file_identity=only_ent,
                     )
 
                 batch_results_snap: list[tuple[int, str]] = []
@@ -13400,11 +14786,14 @@ class AgyController:
                         bound_proj=bound_proj,
                         source_card_task_id=vfiles_card_tid,
                         source_snapshot=v_snap,
+                        sender_userid=sender_userid,
+                        chattype=chattype,
+                        file_identity=ent_i,
                     )
                     joined_one = "\n".join(str(x) for x in res_one)
                     batch_results_snap.append((idx_val, joined_one))
                     m_fc_id = re.search(r"\b(fc_[0-9a-fA-F]{6,20})\b", joined_one)
-                    if m_fc_id and "附件发送确认" in joined_one:
+                    if m_fc_id and ("附件发送确认" in joined_one or "即将发到" in joined_one):
                         with self._state_lock:
                             fc_card = self._reply_card_by_chat.get(self._base_chat_key(chat_key))
                         confirm_cards_snap.append((m_fc_id.group(1), fc_card if isinstance(fc_card, dict) else None))
@@ -13421,7 +14810,7 @@ class AgyController:
                     self._set_reply_card(chat_key, None)
                     fc_cmds = "、".join(f"确认发送 {fid}" for fid, _ in confirm_cards_snap)
                     summary_lines_s.append(
-                        f"\n⚠️ 本批次有 {len(confirm_cards_snap)} 个项目外文件需逐一确认，请分别回复：{fc_cmds}（或回复「取消发送」全部取消）。"
+                        f"\n⚠️ 本批次有 {len(confirm_cards_snap)} 个文件需逐一确认，请分别回复：{fc_cmds}（或回复「取消发送」全部取消）。"
                     )
                 else:
                     self._set_reply_card(chat_key, None)
@@ -13440,6 +14829,8 @@ class AgyController:
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
                     allow_viewed_file_ctx=allow_vctx,
+                    sender_userid=sender_userid,
+                    chattype=chattype,
                 )
             batch_results: list[tuple[int, str]] = []
             confirm_cards: list[tuple[str, dict[str, Any] | None]] = []
@@ -13456,20 +14847,23 @@ class AgyController:
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
                     allow_viewed_file_ctx=allow_vctx,
+                    sender_userid=sender_userid,
+                    chattype=chattype,
                 )
                 first_msg = str(res_one[0]) if res_one else ""
                 if (
                     first_msg.startswith("❌ 当前通道暂不支持直接传文件")
                     or first_msg.startswith("⚠️ 检测到")
+                    or first_msg.startswith("⚠️ 文件列表已过期")
                     or first_msg.startswith("ℹ️ 当前对话尚未列出文件编号")
                 ):
                     return res_one
                 joined_one = "\n".join(str(x) for x in res_one)
                 batch_results.append((idx_val, joined_one))
                 m_fc_id = re.search(r"\b(fc_[0-9a-fA-F]{6,20})\b", joined_one)
-                if m_fc_id and "附件发送确认" in joined_one:
+                if m_fc_id and ("附件发送确认" in joined_one or "即将发到" in joined_one):
                     with self._state_lock:
-                        fc_card = self._reply_card_by_chat.get((chat_key or "").strip())
+                        fc_card = self._reply_card_by_chat.get(self._base_chat_key(chat_key))
                     confirm_cards.append((m_fc_id.group(1), fc_card if isinstance(fc_card, dict) else None))
             summary_lines = [f"📦 批量回传结果（共处理 {len(batch_results)} 个文件）："]
             for idx_val, msg_txt in batch_results:
@@ -13657,6 +15051,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                     return _attach_form_note(res_b)
                 sel_msg = self._select_project_for_new_task(
@@ -13693,6 +15089,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                     return _attach_form_note(res_p)
                 sel_msg = self._select_project_for_new_task(
@@ -13728,6 +15126,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                     return _attach_form_note(res_cur)
                 return [
@@ -13829,6 +15229,8 @@ class AgyController:
                 bot_id=bot_id,
                 chat_key=chat_key,
                 consume_staged_media=False,
+                chattype=chattype,
+                on_target_resolved=on_target_resolved,
             )
 
         # Plan 2: One-step Task Form (`任务表单` / `高级提任务` / `配置任务` / `/task_form`)
@@ -13934,6 +15336,8 @@ class AgyController:
                             chat_key=chat_key,
                             consume_staged_media=consume_staged_media,
                             chattype=chattype,
+                            expected_media_batch_id=expected_media_batch_id,
+                            on_target_resolved=on_target_resolved,
                         )
                     sel_fb = self._select_project_for_new_task(
                         bound_proj,
@@ -14014,6 +15418,7 @@ class AgyController:
                 return ["当前没有待人工确认重试的任务。"]
             if now_rt - float(pending_r.get("created_at") or 0) > MANUAL_RETRY_TTL_SEC:
                 return ["⚠️ 该待重试任务已失效（超过 15 分钟），请重新发送你的指令。"]
+            privacy_on_rt = bool(cfg.get("privacy_mode", False))
             if is_cli_retry:
                 cli_res = self._run_cli_task(
                     prompt=str(pending_r["prompt"]),
@@ -14029,6 +15434,7 @@ class AgyController:
                     chat_key=chat_key,
                     model_override=str(pending_r.get("model") or "").strip(),
                     chattype=chattype,
+                    on_target_resolved=on_target_resolved,
                 )
                 if cli_res and str(cli_res[0]).startswith("⏳ 收到，但"):
                     re_rid = self._register_manual_retry(
@@ -14044,6 +15450,7 @@ class AgyController:
                         re_reason,
                         str(pending_r.get("prompt") or ""),
                         req_id=re_rid,
+                        privacy_mode=privacy_on_rt,
                     )
                     self._bind_manual_retry_card_task_id(re_rid, str(re_card.get("task_id") or ""))
                     self._set_reply_card(chat_key, re_card)
@@ -14090,6 +15497,16 @@ class AgyController:
             p_parent = str(pending_r.get("conv_id") or "").strip() if not pending_r.get("want_new_conv") else ""
             if ok_dc and isinstance(dc_res, dict):
                 new_cid = str(dc_res.get("id") or "").strip()
+                self._emit_target_resolved(
+                    on_target_resolved,
+                    conv_id=new_cid,
+                    cli_conv_id="",
+                    project_id=p_pid,
+                    project_name=p_name,
+                    title=p_title,
+                    engine="desktop",
+                    is_new_conv=bool(pending_r.get("want_new_conv") or not p_parent),
+                )
                 record_conversation_meta(
                     new_cid,
                     p_name,
@@ -14119,6 +15536,12 @@ class AgyController:
                     sender_userid=sender_userid,
                 )
                 sn_lead = f"[{sn}] " if sn else ""
+                if privacy_on_rt:
+                    return [
+                        f"{sn_lead}📤 已提交到电脑 · 开始执行\n"
+                        f"🆔 会话：#{new_cid[:8]}\n"
+                        "🔒 隐私模式已隐藏项目名、标题与指令详情，请在电脑端查看。"
+                    ]
                 return [
                     f"{sn_lead}📤 已提交到电脑 · 已按人工确认重新提交到桌面端开始执行\n"
                     f"📁 项目：{p_name}\n"
@@ -14135,6 +15558,16 @@ class AgyController:
                 )
                 if matched_r and matched_r.get("id"):
                     new_cid = str(matched_r["id"]).strip()
+                    self._emit_target_resolved(
+                        on_target_resolved,
+                        conv_id=new_cid,
+                        cli_conv_id="",
+                        project_id=p_pid,
+                        project_name=p_name,
+                        title=p_title,
+                        engine="desktop",
+                        is_new_conv=bool(pending_r.get("want_new_conv") or not p_parent),
+                    )
                     record_conversation_meta(
                         new_cid,
                         p_name,
@@ -14164,6 +15597,12 @@ class AgyController:
                         sender_userid=sender_userid,
                     )
                     sn_lead = f"[{sn}] " if sn else ""
+                    if privacy_on_rt:
+                        return [
+                            f"{sn_lead}📤 已提交到电脑 · 桌面端响应超时，但已核对到该对话已成功创建并开始执行（未重复提交）\n"
+                            f"🆔 会话：#{new_cid[:8]}\n"
+                            "🔒 隐私模式已隐藏项目名、标题与指令详情，请在电脑端查看。"
+                        ]
                     return [
                         f"{sn_lead}📤 已提交到电脑 · 桌面端响应超时，但已核对到该对话已成功创建并开始执行（未重复提交）\n"
                         f"📁 项目：{p_name}\n"
@@ -14181,9 +15620,12 @@ class AgyController:
                 f"重试桌面失败：{str(dc_res)[:60]}",
                 str(pending_r.get("prompt") or ""),
                 req_id=re_rid_f,
+                privacy_mode=privacy_on_rt,
             )
             self._bind_manual_retry_card_task_id(re_rid_f, str(re_card_f.get("task_id") or ""))
             self._set_reply_card(chat_key, re_card_f)
+            if privacy_on_rt:
+                return ["❌ 手动重试桌面端仍失败（🔒 隐私模式已隐藏错误详情）。\n👉 可点击下方卡片再次重试或改用 CLI 执行。"]
             return [f"❌ 手动重试桌面端仍失败：{dc_res}\n👉 可点击下方卡片再次重试或改用 CLI 执行。"]
 
         # Pinned slot commands ("固定对话编号")
@@ -14293,6 +15735,7 @@ class AgyController:
                 raw_chat_key=raw_chat_key,
                 bot_id=effective_bot_id,
                 item_ids=[str(x.get("id") or "") for x in missed if str(x.get("id") or "").strip()],
+                sender_userid=sender_userid,
             )
             self._set_reply_card(chat_key, undeliv_card)
             return split_chunks("\n".join(lines), max_len=1500)
@@ -14314,14 +15757,26 @@ class AgyController:
         m_rep_one = _REPLAY_ONE_RE.match(text.strip(_STRIP_PUNCT_CHARS))
         if m_rep_one:
             idx_r = int(m_rep_one.group(1))
-            missed, _ = filter_wecom_undelivered_for_chat(
-                load_wecom_undelivered(),
-                chat_key=raw_chat_key,
+            snap_st_r, snap_it_r, snap_err_r = self.resolve_unread_snapshot_item(
+                idx_r,
+                chat_key=chat_key,
+                raw_chat_key=raw_chat_key,
                 bot_id=effective_bot_id,
+                sender_userid=sender_userid,
             )
-            if not (1 <= idx_r <= len(missed)):
-                return [f"❌ 当前会话没有编号 [{idx_r}] 的暂存通知（当前共 {len(missed)} 条），发「未读」查看。"]
-            item = missed[idx_r - 1]
+            if snap_st_r == "missing":
+                return [snap_err_r]
+            if snap_st_r == "ok" and isinstance(snap_it_r, dict):
+                item = snap_it_r
+            else:
+                missed, _ = filter_wecom_undelivered_for_chat(
+                    load_wecom_undelivered(),
+                    chat_key=raw_chat_key,
+                    bot_id=effective_bot_id,
+                )
+                if not (1 <= idx_r <= len(missed)):
+                    return [f"❌ 当前会话没有编号 [{idx_r}] 的暂存通知（当前共 {len(missed)} 条），发「未读」查看。"]
+                item = missed[idx_r - 1]
             prior_state = str(item.get("delivery_state") or "unsent").lower()
             claimed, skipped_sending = claim_wecom_undelivered_for_sending([str(item.get("id") or "")])
             if skipped_sending or not claimed:
@@ -14416,18 +15871,68 @@ class AgyController:
             return split_chunks("\n\n".join(out), max_len=1500)
 
         if norm in ("看更早", "更早", "更多", "继续看", "看剩余", "剩余内容", "下一页", "看全部", "查看更早"):
+            now_m = time.time()
+            base_k_m = self._base_chat_key(chat_key)
+            mem_state_m: dict[str, Any] | None = None
+            page_txt = ""
+            left = 0
             with self._pages_lock:
-                if chat_key:
-                    pages_ref = self._earlier_pages_by_chat.get(chat_key)
+                for mk_old, mv_old in list(self._earlier_pages_by_member.items()):
+                    if not isinstance(mv_old, dict) or (now_m - float(mv_old.get("created_at") or 0.0)) > 1800.0:
+                        self._earlier_pages_by_member.pop(mk_old, None)
+                m_ent = self._earlier_pages_by_member.get(ukey)
+                if isinstance(m_ent, dict):
+                    m_pages = m_ent.get("pages") or []
+                    m_idx = int(m_ent.get("next_idx") or 0)
+                    if 0 <= m_idx < len(m_pages):
+                        page_txt = m_pages[m_idx]
+                        m_ent["next_idx"] = m_idx + 1
+                        m_ent["created_at"] = now_m
+                        left = len(m_pages) - (m_idx + 1)
+                        mem_state_m = dict(m_ent)
+                    else:
+                        return ["✅ 当前对话的全部内容已经展示完毕，没有更早的未读片段了。（发「看内容」可重新查看当前对话）"]
                 else:
-                    pages_ref = self._earlier_pages_by_chat.get("")
-                    if pages_ref is None:
-                        pages_ref = self._earlier_pages
-                if not pages_ref:
-                    return ["✅ 当前对话的全部内容已经展示完毕，没有更早的未读片段了。（发「看内容」可重新查看当前对话）"]
-                page_txt = pages_ref.pop(0)
-                left = len(pages_ref)
-            if active_cid:
+                    if ukey == base_k_m:
+                        pages_ref = self._earlier_pages_by_chat.get(base_k_m)
+                        if pages_ref is None and not base_k_m:
+                            pages_ref = self._earlier_pages
+                    else:
+                        pages_ref = None
+                    if not pages_ref:
+                        return ["✅ 当前对话的全部内容已经展示完毕，没有更早的未读片段了。（发「看内容」可重新查看当前对话）"]
+                    page_txt = pages_ref.pop(0)
+                    left = len(pages_ref)
+
+            if isinstance(mem_state_m, dict):
+                stored_cid = str(mem_state_m.get("conv_id") or "").strip()
+                stored_pname = str(mem_state_m.get("proj_name") or "").strip()
+                stored_title = str(mem_state_m.get("conv_title") or "").strip()
+                stored_pid = str(mem_state_m.get("project_id") or "").strip()
+                if stored_cid:
+                    next_c_m = _call_card_builder_compat(
+                        build_conv_followup_card,
+                        stored_cid,
+                        workspace_name=stored_pname,
+                        conv_title=stored_title,
+                        project_id=stored_pid,
+                        exclude_action="conv_detail",
+                        remain_pages=left,
+                        optional_kwargs={
+                            "foreground_banner": str(mem_state_m.get("foreground_banner") or ""),
+                            "is_foreground": bool(mem_state_m.get("is_foreground", False)),
+                            "is_backgrounded": bool(mem_state_m.get("is_backgrounded", False)),
+                            "read_only": bool(mem_state_m.get("read_only", False)),
+                        },
+                    )
+                else:
+                    next_c_m = build_earlier_pages_card(left) if left > 0 else None
+                next_tid_m = str((next_c_m or {}).get("task_id") or "").strip()
+                if left > 0 and next_tid_m:
+                    with self._pages_lock:
+                        self._earlier_pages_by_card[next_tid_m] = dict(mem_state_m)
+                self._set_reply_card(chat_key, next_c_m)
+            elif active_cid:
                 proj_name, conv_title, _sn = self._resolve_target_meta(
                     active_cid,
                     active_cwd,
@@ -14528,6 +16033,7 @@ class AgyController:
                     is_backgrounded=is_bg_v,
                     read_only=not bool(cfg.get("remote_control_enabled", True)),
                     peek_only=is_peeking_other,
+                    sender_userid=sender_userid,
                 )
             ]
 
@@ -14640,6 +16146,8 @@ class AgyController:
                 chat_key=chat_key,
                 bound_bot=bound_bot,
                 bound_proj=bound_proj,
+                chattype=chattype,
+                on_target_resolved=on_target_resolved,
             )
 
         if norm in ("文件", "看文件", "查看文件", "文件列表", "对话文件", "有哪些文件", "附件"):
@@ -14651,6 +16159,7 @@ class AgyController:
                     project_id=active_proj_id,
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
+                    sender_userid=sender_userid,
                 )
             ]
 
@@ -14660,7 +16169,7 @@ class AgyController:
             vf_pid = active_proj_id
             if not quoted_target:
                 with self._state_lock:
-                    vctx_vf = self._files_view_ctx.get(chat_key)
+                    vctx_vf = self._files_view_ctx.get(ukey)
                 if isinstance(vctx_vf, dict) and (time.time() - float(vctx_vf.get("created_at") or 0.0)) <= FILE_LIST_TTL_SEC:
                     vc_id = str(vctx_vf.get("conv_id") or "").strip()
                     vc_cwd = str(vctx_vf.get("cwd") or "").strip()
@@ -14685,6 +16194,7 @@ class AgyController:
                     project_id=vf_pid,
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
+                    sender_userid=sender_userid,
                 )
             ]
 
@@ -14711,31 +16221,40 @@ class AgyController:
                     project_id=pid_use,
                     bound_bot=bound_bot,
                     bound_proj=bound_proj,
+                    sender_userid=sender_userid,
                 )
             ]
 
         # Bare number ("1".."30" in projects mode, "1".."20" in files mode, "1".."12" in running_convs, "1".."9" otherwise):
-        # smartly send file, inspect project, or select displayed conversation!
+        # Strictly scoped to `view_key` (`ukey`) in group chats — NEVER fall back to shared group `chat_key` files state!
         if norm.isdigit() and 1 <= len(norm) <= 2:
             num_val = int(norm)
             last_mode, last_ts = load_last_list_mode_with_ts(chat_key=view_key)
             if (not last_mode) and view_key == chat_key:
                 last_mode, last_ts = load_last_list_mode_with_ts(chat_key=chat_key)
-            files_mode_ck = load_last_list_mode(chat_key=chat_key)
-            if 1 <= num_val <= 20 and (last_mode == "files" or (last_mode in ("", "convs") and files_mode_ck == "files")):
+            if 1 <= num_val <= 20 and last_mode == "files":
                 f_cid_chk = active_cid
                 f_cwd_chk = active_cwd
                 f_pid_chk = active_proj_id
+                vctx_num_expired = False
                 if not quoted_target:
                     with self._state_lock:
-                        vctx_num = self._files_view_ctx.get(chat_key)
-                    if isinstance(vctx_num, dict) and (time.time() - float(vctx_num.get("created_at") or 0.0)) <= FILE_LIST_TTL_SEC:
-                        vc = str(vctx_num.get("conv_id") or "").strip()
-                        if vc:
-                            f_cid_chk = vc
-                            f_cwd_chk = str(vctx_num.get("cwd") or "").strip()
-                            f_pid_chk = str(vctx_num.get("project_id") or "").strip()
-                f_state, f_list, _ = load_last_files_for_scope(conv_id=f_cid_chk, chat_key=chat_key)
+                        vctx_num = self._files_view_ctx.get(view_key)
+                        vctx_num_copy = dict(vctx_num) if isinstance(vctx_num, dict) else None
+                    if isinstance(vctx_num_copy, dict):
+                        vn_owner = str(vctx_num_copy.get("owner_userid") or "").strip()
+                        if (not (sender_userid or "").strip()) or (not vn_owner) or (vn_owner.lower() == (sender_userid or "").strip().lower()):
+                            if (time.time() - float(vctx_num_copy.get("created_at") or 0.0)) > FILE_LIST_TTL_SEC:
+                                vctx_num_expired = True
+                            else:
+                                vc = str(vctx_num_copy.get("conv_id") or "").strip()
+                                if vc:
+                                    f_cid_chk = vc
+                                    f_cwd_chk = str(vctx_num_copy.get("cwd") or "").strip()
+                                    f_pid_chk = str(vctx_num_copy.get("project_id") or "").strip()
+                if vctx_num_expired:
+                    return ["⚠️ 文件列表已过期或文件已变更（缓存已过期），请先回复「文件」刷新后再选。"]
+                f_state, f_list, _ = load_last_files_for_scope(conv_id=f_cid_chk, chat_key=view_key)
                 if f_state == "ok" and f_list:
                     return self._handle_send_file_request(
                         norm,
@@ -14749,6 +16268,7 @@ class AgyController:
                         bound_proj=bound_proj,
                         allow_viewed_file_ctx=(not quoted_target),
                         sender_userid=sender_userid,
+                        chattype=chattype,
                     )
                 if (not quoted_target) and f_state in ("mismatch", "expired"):
                     return self._handle_send_file_request(
@@ -14763,7 +16283,9 @@ class AgyController:
                         bound_proj=bound_proj,
                         allow_viewed_file_ctx=False,
                         sender_userid=sender_userid,
+                        chattype=chattype,
                     )
+                return ["⚠️ 文件列表已过期或文件已变更，请先回复「文件」刷新后再选。"]
             if not quoted_target:
                 if last_mode == "running_empty":
                     return ["ℹ️ 当前暂无进行中的任务，没有可切换的进行中编号；发「进行中」刷新，或发「切到固定 1」切换到固定槽位。"]
@@ -14887,6 +16409,8 @@ class AgyController:
                                 chat_key=chat_key,
                                 consume_staged_media=consume_staged_media,
                                 chattype=chattype,
+                                expected_media_batch_id=expected_media_batch_id,
+                                on_target_resolved=on_target_resolved,
                             )
                         return [
                             self._select_project_for_new_task(
@@ -14928,6 +16452,8 @@ class AgyController:
                     bot_id=bot_id,
                     consume_staged_media=consume_staged_media,
                     chattype=chattype,
+                    expected_media_batch_id=expected_media_batch_id,
+                    on_target_resolved=on_target_resolved,
                 )
 
             m_vt = _VERB_TASK_CMD_RE.match(text)
@@ -14966,6 +16492,8 @@ class AgyController:
                                 chat_key=chat_key,
                                 consume_staged_media=consume_staged_media,
                                 chattype=chattype,
+                                expected_media_batch_id=expected_media_batch_id,
+                                on_target_resolved=on_target_resolved,
                             )
                         return [
                             self._select_project_for_new_task(
@@ -15007,6 +16535,8 @@ class AgyController:
                                 chat_key=chat_key,
                                 consume_staged_media=consume_staged_media,
                                 chattype=chattype,
+                                expected_media_batch_id=expected_media_batch_id,
+                                on_target_resolved=on_target_resolved,
                             )
                         return [
                             self._select_project_for_new_task(
@@ -15029,6 +16559,8 @@ class AgyController:
                         chat_key=chat_key,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                 if not rest_vt:
                     return [self._start_project_task_picker(chat_key=chat_key, sender_userid=sender_userid)]
@@ -15049,6 +16581,8 @@ class AgyController:
                         bot_id=bot_id,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                 matched_ps, task_body, raw_q = self._split_leading_project_and_task(
                     rest_vt,
@@ -15068,6 +16602,8 @@ class AgyController:
                         bot_id=bot_id,
                         consume_staged_media=consume_staged_media,
                         chattype=chattype,
+                        expected_media_batch_id=expected_media_batch_id,
+                        on_target_resolved=on_target_resolved,
                     )
                 return [
                     self._start_project_task_picker(
@@ -15528,6 +17064,8 @@ class AgyController:
                                         chat_key=chat_key,
                                         consume_staged_media=consume_staged_media,
                                         chattype=chattype,
+                                        expected_media_batch_id=expected_media_batch_id,
+                                        on_target_resolved=on_target_resolved,
                                     )
                                 return [
                                     self._select_project_for_new_task(
@@ -15686,6 +17224,7 @@ class AgyController:
                     bound_proj=bound_proj,
                     allow_viewed_file_ctx=(not quoted_target),
                     sender_userid=sender_userid,
+                    chattype=chattype,
                 )
 
         # 3) Check if the (remaining) prompt asks to create a brand-new conversation!
@@ -15730,6 +17269,8 @@ class AgyController:
                             bot_id=bot_id,
                             consume_staged_media=consume_staged_media,
                             chattype=chattype,
+                            expected_media_batch_id=expected_media_batch_id,
+                            on_target_resolved=on_target_resolved,
                         )
                 else:
                     matched_ps, task_body, raw_q = self._split_leading_project_and_task(
@@ -15765,6 +17306,8 @@ class AgyController:
                                 bot_id=bot_id,
                                 consume_staged_media=consume_staged_media,
                                 chattype=chattype,
+                                expected_media_batch_id=expected_media_batch_id,
+                                on_target_resolved=on_target_resolved,
                             )
 
             want_new_conv = True
@@ -15796,7 +17339,7 @@ class AgyController:
 
             save_last_list_mode("convs", chat_key=view_key)
             with self._state_lock:
-                self._files_view_ctx.pop(chat_key, None)
+                self._files_view_ctx.pop(ukey, None)
             upd_new: dict[str, Any] = {
                 "remote_conv_id": "",
                 "remote_conv_state": "awaiting_new",
@@ -15895,6 +17438,7 @@ class AgyController:
                             "created_at": time.time(),
                             "reason": "media_target_conflict",
                             "owner_userid": (sender_userid or "").strip(),
+                            "expected_media_batch_id": expected_media_batch_id,
                             "card_task_id": str((rc_card_mt or {}).get("task_id") or "") if cards_on_mt else "",
                         }
                     self._set_reply_card(chat_key, rc_card_mt if cards_on_mt else None)
@@ -15972,6 +17516,7 @@ class AgyController:
                             "created_at": time.time(),
                             "reason": reason,
                             "owner_userid": (sender_userid or "").strip(),
+                            "expected_media_batch_id": expected_media_batch_id,
                             "card_task_id": str((rc_card or {}).get("task_id") or "") if _cards_enabled(scoped_cfg) else "",
                         }
                     self._set_reply_card(chat_key, rc_card)
@@ -16021,6 +17566,7 @@ class AgyController:
                             "created_at": time.time(),
                             "reason": "deleted_quoted",
                             "owner_userid": (sender_userid or "").strip(),
+                            "expected_media_batch_id": expected_media_batch_id,
                             "card_task_id": str((rc_card_q or {}).get("task_id") or "") if _cards_enabled(scoped_cfg) else "",
                         }
                     self._set_reply_card(chat_key, rc_card_q)
@@ -16057,6 +17603,8 @@ class AgyController:
             chat_key=chat_key,
             consume_staged_media=consume_staged_media,
             chattype=chattype,
+            expected_media_batch_id=expected_media_batch_id,
+            on_target_resolved=on_target_resolved,
         )
 
     @staticmethod
@@ -16398,7 +17946,7 @@ class AgyController:
         with self._state_lock:
             self._pending_route_confirm.pop(ukey, None)
             self._pending_task_form_prompt.pop(ukey, None)
-            self._files_view_ctx.pop(chat_key, None)
+            self._files_view_ctx.pop(ukey, None)
             self._pending_project_task[ukey] = {
                 "stage": "await_prompt",
                 "projects": [],
@@ -16432,6 +17980,8 @@ class AgyController:
         *,
         consume_staged_media: bool = True,
         chattype: str = "",
+        expected_media_batch_id: str = "",
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         ukey = self._user_state_key(chat_key, sender_userid)
         with self._state_lock:
@@ -16450,6 +18000,8 @@ class AgyController:
                     chat_key=chat_key,
                     consume_staged_media=consume_staged_media,
                     chattype=chattype,
+                    expected_media_batch_id=expected_media_batch_id,
+                    on_target_resolved=on_target_resolved,
                 )
             return [self._select_project_for_new_task(chosen, chat_key=chat_key, sender_userid=sender_userid)]
 
@@ -16492,6 +18044,8 @@ class AgyController:
         *,
         consume_staged_media: bool = True,
         chattype: str = "",
+        expected_media_batch_id: str = "",
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         """Atomically switch to the target project and create a brand-new conversation with the given task."""
         pid = str(proj.get("project_id") or "").strip()
@@ -16569,6 +18123,8 @@ class AgyController:
             chat_key=chat_key,
             consume_staged_media=consume_staged_media,
             chattype=chattype,
+            expected_media_batch_id=expected_media_batch_id,
+            on_target_resolved=on_target_resolved,
         )
 
     @staticmethod
@@ -17207,9 +18763,13 @@ class AgyController:
         chat_key: str,
         consume_staged_media: bool = True,
         chattype: str = "",
+        expected_media_batch_id: str = "",
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[str]:
         """Dispatch a resolved user prompt to Desktop ConversationService (preferred) or CLI fallback."""
         clean_prompt = prompt
+        privacy_on_dp = bool(cfg.get("privacy_mode", False))
+        ukey_dp = self._user_state_key(chat_key, sender_userid)
         bound_bot, bound_proj = self._resolve_bound_bot_context(cfg, bot_id)
         staged_qp_before = (
             self._peek_staged_inbound_quoted_prefix(chat_key, sender_userid=sender_userid)
@@ -17222,6 +18782,7 @@ class AgyController:
                 sender_userid=sender_userid,
                 target_conv_id=active_cid,
                 explicit_target=bool(quoted_target),
+                expected_batch_id=expected_media_batch_id,
             )
             if consume_staged_media
             else []
@@ -17373,6 +18934,16 @@ class AgyController:
             if ok_dc and isinstance(dc_res, dict):
                 _mark_media_batches_dispatched()
                 new_cid = str(dc_res.get("id") or "").strip()
+                self._emit_target_resolved(
+                    on_target_resolved,
+                    conv_id=new_cid,
+                    cli_conv_id="",
+                    project_id=proj_id,
+                    project_name=proj_name,
+                    title=new_title,
+                    engine="desktop",
+                    is_new_conv=bool(want_new_conv or not is_desktop_continue),
+                )
                 record_conversation_meta(
                     new_cid,
                     proj_name,
@@ -17394,7 +18965,7 @@ class AgyController:
                     "remote_cwd": cwd if (cwd and Path(cwd).is_dir()) else "",
                 }
                 with self._state_lock:
-                    self._files_view_ctx.pop(chat_key, None)
+                    self._files_view_ctx.pop(ukey_dp, None)
                 self._update_scoped_selection_if_version(
                     sel_ver,
                     upd_dc,
@@ -17415,14 +18986,25 @@ class AgyController:
                         target_token=new_cid[:8].lower(),
                         is_backgrounded=is_conv_backgrounded(new_cid, scope_key=fsk_dc, bot_id=bot_id),
                         read_only=False,
-                        privacy_mode=bool(cfg.get("privacy_mode", False)),
+                        privacy_mode=privacy_on_dp,
                         include_refresh=True,
+                        can_stop=False,
                     )
                     self._set_reply_card(chat_key, init_prog_card)
                 self._log(
                     f"已传入 Antigravity 桌面端执行 (项目={proj_name}, 模型={model_use}, id={new_cid[:8]}, 标题={new_title})"
                 )
                 sn_lead = f"[{sn}] " if sn else ""
+                if privacy_on_dp:
+                    media_line_p = f"📎 附件：{len(staged_media)} 个\n" if staged_media else ""
+                    ctx_line_p = f"📄 引用文件：{len(staged_ctx_files)} 个\n" if staged_ctx_files else ""
+                    return [
+                        f"{sn_lead}📤 已提交到电脑 · 开始执行\n"
+                        f"🆔 会话：#{new_cid[:8]}\n"
+                        f"{media_line_p}"
+                        f"{ctx_line_p}"
+                        "🔒 隐私模式已隐藏项目名、标题与指令详情，请在电脑端查看。"
+                    ]
                 conv_kind = "新建续聊对话（精简摘要 + 原对话按需回溯）" if is_desktop_continue else "桌面对话"
                 model_disp = format_model_display(model_use)
                 media_line = f"📎 已附带附件：{len(staged_media)} 个\n" if staged_media else ""
@@ -17462,6 +19044,16 @@ class AgyController:
                 if matched_dc and matched_dc.get("id"):
                     _mark_media_batches_dispatched()
                     new_cid = str(matched_dc["id"]).strip()
+                    self._emit_target_resolved(
+                        on_target_resolved,
+                        conv_id=new_cid,
+                        cli_conv_id="",
+                        project_id=proj_id,
+                        project_name=proj_name,
+                        title=new_title,
+                        engine="desktop",
+                        is_new_conv=bool(want_new_conv or not is_desktop_continue),
+                    )
                     record_conversation_meta(
                         new_cid,
                         proj_name,
@@ -17483,7 +19075,7 @@ class AgyController:
                         "remote_cwd": cwd if (cwd and Path(cwd).is_dir()) else "",
                     }
                     with self._state_lock:
-                        self._files_view_ctx.pop(chat_key, None)
+                        self._files_view_ctx.pop(ukey_dp, None)
                     self._update_scoped_selection_if_version(
                         sel_ver,
                         upd_dc_v,
@@ -17504,12 +19096,19 @@ class AgyController:
                             target_token=new_cid[:8].lower(),
                             is_backgrounded=is_conv_backgrounded(new_cid, scope_key=fsk_dc_v, bot_id=bot_id),
                             read_only=False,
-                            privacy_mode=bool(cfg.get("privacy_mode", False)),
+                            privacy_mode=privacy_on_dp,
                             include_refresh=True,
+                            can_stop=False,
                         )
                         self._set_reply_card(chat_key, init_prog_card_v)
                     sn_lead = f"[{sn}] " if sn else ""
                     self._log(f"桌面端创建回包超时，但已核对到对话已受理 ({new_cid[:8]})，避免重复执行")
+                    if privacy_on_dp:
+                        return [
+                            f"{sn_lead}📤 已提交到电脑 · 桌面端响应超时，但已核对到该对话已成功创建并开始执行（未重复提交）\n"
+                            f"🆔 会话：#{new_cid[:8]}\n"
+                            "🔒 隐私模式已隐藏项目名、标题与指令详情，请在电脑端查看。"
+                        ]
                     return [
                         f"{sn_lead}📤 已提交到电脑 · 桌面端响应超时，但已核对到该对话已成功创建并开始执行（未重复提交）\n"
                         f"📁 项目：{proj_name}\n"
@@ -17533,10 +19132,22 @@ class AgyController:
                         "want_new_conv": want_new_conv,
                     },
                 )
-                retry_card = build_manual_retry_card(str(dc_res), clean_prompt[:100], req_id=retry_req_id)
+                retry_card = build_manual_retry_card(
+                    str(dc_res),
+                    clean_prompt[:100],
+                    req_id=retry_req_id,
+                    privacy_mode=privacy_on_dp,
+                )
                 self._bind_manual_retry_card_task_id(retry_req_id, str(retry_card.get("task_id") or ""))
                 self._set_reply_card(chat_key, retry_card)
                 self._log(f"桌面端创建请求状态未知 ({dc_res})，为避免重复执行已暂停自动回退")
+                if privacy_on_dp:
+                    return [
+                        "⚠️ 桌面端创建对话请求超时或回包异常，当前无法确认桌面端是否已受理该任务。\n"
+                        "🔒 隐私模式已隐藏指令与错误详情。\n"
+                        "🛡️ 为避免重复执行同一任务，已暂停自动回退到 CLI。\n"
+                        "👉 请先发「项目」或「列表」确认；如确认未创建，回复「强制重试」重试桌面端，或回复「改用CLI重试」切到 CLI 执行。"
+                    ]
                 return [
                     "⚠️ 桌面端创建对话请求超时或回包异常，当前无法确认桌面端是否已受理该任务。\n"
                     f"详情：{dc_res}\n"
@@ -17562,10 +19173,20 @@ class AgyController:
                         "want_new_conv": want_new_conv,
                     },
                 )
-                retry_card = build_manual_retry_card(str(dc_res), clean_prompt[:100], req_id=retry_req_id)
+                retry_card = build_manual_retry_card(
+                    str(dc_res),
+                    clean_prompt[:100],
+                    req_id=retry_req_id,
+                    privacy_mode=privacy_on_dp,
+                )
                 self._bind_manual_retry_card_task_id(retry_req_id, str(retry_card.get("task_id") or ""))
                 self._set_reply_card(chat_key, retry_card)
                 self._log(f"桌面端明确拒绝创建对话 ({dc_res})，等待人工确认")
+                if privacy_on_dp:
+                    return [
+                        "❌ 桌面端拒绝创建该对话（🔒 隐私模式已隐藏指令与错误详情）。\n"
+                        "👉 如需改为后台 CLI 执行，请回复「改用CLI重试」。"
+                    ]
                 return [
                     f"❌ 桌面端拒绝创建该对话：{dc_res}\n"
                     "👉 如需改为后台 CLI 执行，请回复「改用CLI重试」。"
@@ -17592,6 +19213,7 @@ class AgyController:
             staged_quoted_prefix=staged_quoted_prefix,
             chattype=chattype,
             on_dispatch_verified=_mark_media_batches_dispatched,
+            on_target_resolved=on_target_resolved,
         )
 
     def _match_project_id_for_cwd(self, cwd: str, preferred_project_name: str = "") -> tuple[str, str]:
@@ -17928,7 +19550,10 @@ class AgyController:
         chat_key: str = "",
         chattype: str = "",
         on_process_started: Callable[[], None] | None = None,
+        on_target_resolved: Callable[[dict[str, Any]], None] | None = None,
+        _target_already_emitted: bool = False,
     ) -> list[str]:
+        privacy_on_agy = bool(cfg.get("privacy_mode", False))
         bound_bot, bound_proj = self._resolve_bound_bot_context(cfg, bot_id)
         cwd = str(cfg.get("remote_cwd") or "").strip()
         target_pid = str((bound_proj or {}).get("project_id") or cfg.get("remote_project_id") or "").strip()
@@ -17967,6 +19592,25 @@ class AgyController:
 
         effective_resume = mapped_cli_id if mapped_cli_id else ("" if is_desktop_only else conv_id)
         effective_prompt = self._build_desktop_handoff_prompt(conv_id, prompt) if is_desktop_only else prompt
+        cid_ref_base = f"#{conv_id[:8]}" if conv_id else "新会话"
+
+        if not _target_already_emitted:
+            _p_init, _t_init, _ = self._resolve_target_meta(
+                conv_id,
+                cwd,
+                use_global_slot=False,
+                bound_proj=bound_proj,
+            )
+            self._emit_target_resolved(
+                on_target_resolved,
+                conv_id=conv_id,
+                cli_conv_id=effective_resume,
+                project_id=matched_pid or target_pid,
+                project_name=ws_name or _p_init,
+                title=_t_init if conv_id else "",
+                engine="cli",
+                is_new_conv=not bool(conv_id),
+            )
 
         self._log(
             f"执行远程任务 (项目={ws_name}, 桌面会话={conv_id[:8] if conv_id else 'new'}, "
@@ -18001,6 +19645,8 @@ class AgyController:
                 was_cancelled = self._cancelled_by_user
                 self._cancelled_by_user = False
             if was_cancelled:
+                if privacy_on_agy:
+                    return [f"🛑 任务已被中止（{cid_ref_base}）。\n🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"]
                 return [f"🛑 任务已被中止。\n📁 项目：{ws_name}"]
 
             # Retry ONLY on structured failure indicating missing resume trajectory — NEVER on status==SUCCESS or response prose!
@@ -18032,6 +19678,8 @@ class AgyController:
                     was_cancelled = self._cancelled_by_user
                     self._cancelled_by_user = False
                 if was_cancelled:
+                    if privacy_on_agy:
+                        return [f"🛑 任务已被中止（{cid_ref_base}）。\n🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"]
                     return [f"🛑 任务已被中止。\n📁 项目：{ws_name}"]
 
             if parsed is not None:
@@ -18108,7 +19756,19 @@ class AgyController:
                     use_global_slot=(bound_bot is None),
                     bound_proj=bound_proj,
                 )
+                if new_cli_cid and new_cli_cid != effective_resume:
+                    self._emit_target_resolved(
+                        on_target_resolved,
+                        conv_id=target_cid,
+                        cli_conv_id=new_cli_cid,
+                        project_id=matched_pid or target_pid,
+                        project_name=proj_name or ws_name,
+                        title=conv_title,
+                        engine="cli",
+                        is_new_conv=not bool(conv_id),
+                    )
                 id_tag = f" (#{target_cid[:8]})" if target_cid else ""
+                cid_tag_p = f"#{target_cid[:8]}" if target_cid else "新会话"
                 conv_line = (f"[{slot_num}] {conv_title}" if slot_num else conv_title) + id_tag
                 slot_lead = f"[{slot_num}] " if slot_num else ""
                 status = str(parsed.get("status") or "").upper()
@@ -18119,6 +19779,11 @@ class AgyController:
                     if not reply:
                         perm_err = self._detect_cli_permission_denial(new_cli_cid or effective_resume)
                         if perm_err:
+                            if privacy_on_agy:
+                                return [
+                                    f"{slot_lead}⚠️ 未执行成功（{dur:.1f}s · {cid_tag_p}）\n"
+                                    "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                                ]
                             return split_chunks(
                                 f"{slot_lead}⚠️ 未执行成功\n"
                                 f"📁 项目：{proj_name}\n"
@@ -18131,6 +19796,12 @@ class AgyController:
                         reply = "（任务已完成，无文本输出）"
                     if has_real_reply:
                         self._set_reply_feedback_eligible(eff_owner_ck, True)
+                    if privacy_on_agy:
+                        return [
+                            f"{slot_lead}✅ 执行完成（{dur:.1f}s）\n"
+                            f"🆔 会话：{cid_tag_p}\n"
+                            "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                        ]
                     header = (
                         f"{slot_lead}✅ 执行完成（{dur:.1f}s）\n"
                         f"📁 项目：{proj_name}\n"
@@ -18138,6 +19809,12 @@ class AgyController:
                         "━━━━━━━━━━\n"
                     )
                     return split_chunks(header + reply, max_len=1500)
+                if privacy_on_agy:
+                    return [
+                        f"{slot_lead}❌ 执行失败（{dur:.1f}s）\n"
+                        f"🆔 会话：{cid_tag_p}\n"
+                        "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                    ]
                 err_txt = str(parsed.get("error") or parsed.get("response") or stderr or "未知错误").strip()
                 return split_chunks(
                     f"{slot_lead}❌ 执行失败\n📁 项目：{proj_name}\n💬 对话：{conv_line}\n━━━━━━━━━━\n{err_txt}",
@@ -18147,19 +19824,46 @@ class AgyController:
             combined = (stdout or "").strip() or (stderr or "").strip()
             if rc == 0 and combined:
                 self._set_reply_feedback_eligible(eff_owner_ck, True)
+                if privacy_on_agy:
+                    return [
+                        f"✅ 执行完成（{cid_ref_base}）\n"
+                        "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                    ]
                 return split_chunks(f"✅ 执行完成\n📁 项目：{ws_name}\n━━━━━━━━━━\n" + simplify_markdown(combined), max_len=1500)
             if rc != 0:
+                if privacy_on_agy:
+                    return [
+                        f"❌ 执行失败（code={rc} · {cid_ref_base}）\n"
+                        "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                    ]
                 return split_chunks(f"❌ 执行失败（code={rc} · 项目：{ws_name}）：\n{combined[:1200]}", max_len=1500)
+            if privacy_on_agy:
+                return [
+                    f"✅ 执行完成（{cid_ref_base}）\n"
+                    "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                ]
             return [f"✅ 执行完成（项目：{ws_name}，无文本输出）。"]
 
         except subprocess.TimeoutExpired:
             timeout_sec = max(30, int(cfg.get("remote_timeout_sec", 300)))
             self._log(f"远程任务超时（{timeout_sec}s）已中止")
+            if privacy_on_agy:
+                return [
+                    f"⏱️ 任务执行超过 {timeout_sec} 秒已自动中止（{cid_ref_base}）。\n"
+                    "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                ]
             return [f"⏱️ 任务执行超过 {timeout_sec} 秒已自动中止。\n📁 项目：{ws_name}"]
         except FileNotFoundError:
+            if privacy_on_agy:
+                return ["❌ 未找到 Antigravity CLI，请检查电脑端 agy 是否已安装。"]
             return [f"❌ 未找到 Antigravity CLI（{self._agy_exe}），请检查 agy 是否已安装。"]
         except Exception as exc:
             self._log(f"执行 agy 异常: {exc}")
+            if privacy_on_agy:
+                return [
+                    f"❌ 调用 Antigravity 异常（{cid_ref_base}）。\n"
+                    "🔒 隐私模式已隐藏项目名与回复正文，请在电脑端查看。"
+                ]
             return [f"❌ 调用 Antigravity 异常：{exc}"]
         finally:
             with self._proc_lock:

@@ -78,10 +78,15 @@ from config_store import (  # noqa: E402
     update_wecom_undelivered,
     validate_config_values,
 )
+from hook_dispatch import (  # noqa: E402
+    ASK_QUESTION_SYNC_MAX_REASON_CHARS,
+    format_ask_question_sync_reason,
+)
 from interactive_gate import (  # noqa: E402
     InteractiveGateManager,
     WaitingForUserWatcher,
     classify_tool_risk,
+    format_multi_select_example,
 )
 from path_security import (  # noqa: E402
     get_windows_desktop_dir,
@@ -108,6 +113,7 @@ from system_presence import (  # noqa: E402
     format_presence_summary,
 )
 from transcript_parser import (  # noqa: E402
+    _pick_safe_privacy_status_label,
     build_event_from_hook,
     compute_waiting_choice_fingerprint,
     find_latest_transcript,
@@ -1355,6 +1361,16 @@ def _is_manual_edited_pkg(pkg: dict[str, Any]) -> bool:
     return bool(pkg.get("manual_edited"))
 
 
+def _is_preserved_body_pkg(pkg: dict[str, Any]) -> bool:
+    """Return True when the package carries a pre-rendered/resend body that must not be reformatted."""
+    return (
+        _is_manual_edited_pkg(pkg)
+        or bool(pkg.get("preserve_message"))
+        or bool(str(pkg.get("undelivered_id") or "").strip())
+        or bool(str(pkg.get("resend_id") or "").strip())
+    )
+
+
 _UNCONFIRMED_DETAIL_KEYWORDS = (
     "未确认",
     "未收到企微回执",
@@ -1532,6 +1548,110 @@ def _compute_undelivered_chunk_update(
             kept_chunks = [ft]
             kept_states = ["unsent"]
     return ("unsent", kept_chunks, kept_states)
+
+
+def _split_unsent_and_unconfirmed_chunks(item: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Split aligned `chunks`/`chunk_states` into `(unsent_chunks, unconfirmed_chunks)`."""
+    raw_chunks = item.get("chunks") if isinstance(item.get("chunks"), list) else []
+    raw_states = item.get("chunk_states") if isinstance(item.get("chunk_states"), list) else []
+    if raw_chunks and len(raw_chunks) == len(raw_states):
+        unsent_c: list[str] = []
+        unconf_c: list[str] = []
+        for c, s in zip(raw_chunks, raw_states):
+            c_txt = str(c or "")
+            if not c_txt.strip():
+                continue
+            if str(s or "").strip().lower() == "unconfirmed":
+                unconf_c.append(c_txt)
+            else:
+                unsent_c.append(c_txt)
+        return unsent_c, unconf_c
+    return [], []
+
+
+def _item_has_unsent_chunks(item: dict[str, Any]) -> bool:
+    """Return True when an undelivered record is 'unsent' or is 'unconfirmed' with remaining 'unsent' chunks."""
+    st = str(item.get("delivery_state") or "unsent").strip().lower()
+    if st == "unsent":
+        return True
+    if st == "unconfirmed":
+        unsent_c, _unconf_c = _split_unsent_and_unconfirmed_chunks(item)
+        return bool(unsent_c)
+    return False
+
+
+def _build_undelivered_resend_pkg(
+    it: dict[str, Any],
+    cur_cfg: dict[str, Any],
+    *,
+    prior_state: str = "unsent",
+    unsent_only: bool = False,
+) -> dict[str, Any]:
+    """Build a delivery-queue package for desktop Offline Replay Center resend."""
+    it_priv = is_undelivered_item_private(it, cur_cfg)
+    preserved_unconfirmed_it: list[str] = []
+    eff_prior_state = "unconfirmed" if str(prior_state or "").strip().lower() == "unconfirmed" else "unsent"
+    if it_priv:
+        redacted_body, _red_chunks, _safe_r, _ = render_undelivered_item_for_send(it, cur_cfg)
+        body_send = redacted_body
+        raw_chunks_it: list[str] = []
+        raw_cstates_it: list[str] = []
+    else:
+        rem_chunks = it.get("chunks") if isinstance(it.get("chunks"), list) else []
+        raw_cstates_full = list(it.get("chunk_states") or []) if isinstance(it.get("chunk_states"), list) else []
+        if unsent_only:
+            unsent_c, unconf_c = _split_unsent_and_unconfirmed_chunks(it)
+            if unsent_c and unconf_c:
+                body_send = "\n\n".join(unsent_c)
+                raw_chunks_it = list(unsent_c)
+                raw_cstates_it = ["unsent"] * len(unsent_c)
+                preserved_unconfirmed_it = list(unconf_c)
+                eff_prior_state = "unsent"
+            elif unsent_c:
+                body_send = "\n\n".join(unsent_c)
+                raw_chunks_it = list(unsent_c)
+                raw_cstates_it = ["unsent"] * len(unsent_c)
+                eff_prior_state = "unsent"
+            else:
+                body_send = "\n\n".join(str(c) for c in rem_chunks) if rem_chunks else str(it.get("text") or "")
+                raw_chunks_it = list(rem_chunks)
+                raw_cstates_it = raw_cstates_full
+        else:
+            body_send = "\n\n".join(str(c) for c in rem_chunks) if rem_chunks else str(it.get("text") or "")
+            raw_chunks_it = list(rem_chunks)
+            raw_cstates_it = raw_cstates_full
+    uid_it = str(it.get("id") or "")
+    safe_sl_it = (
+        _pick_safe_privacy_status_label(it)
+        if it_priv
+        else str(it.get("status_label") or "任务更新")
+    )
+    return {
+        "title": (safe_sl_it if it_priv else (it.get("title") or "断线补发通知")),
+        "message": body_send,
+        "target_chatid": str(it.get("target_chatid") or ""),
+        "target_bot_id": str(it.get("bot_id") or "").strip(),
+        "force_send": True,
+        "preserve_message": True,
+        "undelivered_id": uid_it,
+        "prior_delivery_state": eff_prior_state,
+        "prior_chunks": raw_chunks_it,
+        "prior_chunk_states": raw_cstates_it,
+        "preserved_unconfirmed_chunks": preserved_unconfirmed_it,
+        "enqueued_privacy_mode": it_priv,
+        "privacy_mode": it_priv,
+        "privacy_masked": it_priv,
+        "event": {
+            "event_name": it.get("event_name", "Stop"),
+            "workspace_name": "" if it_priv else it.get("workspace", ""),
+            "task_desc": "" if it_priv else it.get("summary", ""),
+            "status_label": safe_sl_it,
+            "conversation_id": it.get("conversation_id", ""),
+            "enqueued_privacy_mode": it_priv,
+            "privacy_mode": it_priv,
+            "privacy_masked": it_priv,
+        },
+    }
 
 
 _GROUP_PUSH_MODE_CODE_TO_LABEL: dict[str, str] = {
@@ -4975,11 +5095,42 @@ class NotifierApp:
                 "reason": "当前处于仅配对模式（未配置白名单），高危操作已转回电脑端确认",
             }
 
-        if conv_id and self._gate.is_session_exempt(conv_id):
+        route_info = get_conversation_route(conv_id) if conv_id else {"source_chatid": "", "sender_userid": "", "bot_id": ""}
+        ev_meta = get_conversation_meta(conv_id) if conv_id else None
+        ws_name = str(
+            (ev_meta or {}).get("project_name")
+            or (Path(ws_paths[0]).name if ws_paths else "")
+            or (Path(cwd).name if cwd else "")
+            or "当前项目"
+        ).strip()
+        conv_title = _safe_first_line((ev_meta or {}).get("title") or payload.get("last_user_input") or "", "", 60)
+        pt_route = resolve_notification_route(
+            {
+                "conversation_id": conv_id,
+                "project_id": str((ev_meta or {}).get("project_id") or "").strip(),
+                "workspace_path": str(ws_paths[0] if ws_paths else cwd).strip(),
+                "workspace_name": ws_name,
+            },
+            cfg,
+        )
+        target_chatid = str(pt_route.get("chatid") or "").strip()
+        target_bot_id = str(pt_route.get("bot_id") or "").strip()
+        pt_bot_connected = _bot_is_connected(self._wecom_bot, target_bot_id, allow_primary_fallback=True, cfg=cfg)
+        eff_bot_id = (
+            _bot_resolve_live_id(self._wecom_bot, target_bot_id, allow_primary_fallback=True, cfg=cfg)
+            if pt_bot_connected
+            else target_bot_id
+        )
+
+        if conv_id and self._gate.is_session_exempt(
+            conv_id,
+            bot_id=eff_bot_id,
+            chatid=target_chatid,
+            allowed_users=wl_set,
+        ):
             append_log(f"[PreToolUse] 会话 #{conv_id[:8]} 已开启本会话免审，自动放行: {risk.get('summary', '')}")
             return 200, {"ok": True, "decision": "allow", "session_exempt": True}
 
-        route_info = get_conversation_route(conv_id) if conv_id else {"source_chatid": "", "sender_userid": "", "bot_id": ""}
         is_remote_origin = bool(route_info.get("source_chatid") or route_info.get("sender_userid"))
         if bool(cfg.get("pretool_respect_away_policy", True)):
             away_res = evaluate_away_push_policy(
@@ -5007,31 +5158,11 @@ class NotifierApp:
                 "reason": dnd_pt_reason,
             }
 
-        ev_meta = get_conversation_meta(conv_id) if conv_id else None
-        ws_name = str(
-            (ev_meta or {}).get("project_name")
-            or (Path(ws_paths[0]).name if ws_paths else "")
-            or (Path(cwd).name if cwd else "")
-            or "当前项目"
-        ).strip()
-        conv_title = _safe_first_line((ev_meta or {}).get("title") or payload.get("last_user_input") or "", "", 60)
-        pt_route = resolve_notification_route(
-            {
-                "conversation_id": conv_id,
-                "project_id": str((ev_meta or {}).get("project_id") or "").strip(),
-                "workspace_path": str(ws_paths[0] if ws_paths else cwd).strip(),
-                "workspace_name": ws_name,
-            },
-            cfg,
-        )
-        target_chatid = str(pt_route.get("chatid") or "").strip()
-        target_bot_id = str(pt_route.get("bot_id") or "").strip()
-
-        if not _bot_is_connected(self._wecom_bot, target_bot_id, allow_primary_fallback=True, cfg=cfg) or not target_chatid:
+        if not pt_bot_connected or not target_chatid:
             append_log("[PreToolUse] 企业微信未在线或未绑定收件人，高危操作转回桌面确认")
             return 200, {"ok": True, "decision": "ask", "reason": "企业微信未在线或未绑定收件人，请改在电脑端确认"}
 
-        used_bot_id = _bot_resolve_live_id(self._wecom_bot, target_bot_id, allow_primary_fallback=True, cfg=cfg)
+        used_bot_id = eff_bot_id
         timeout_sec = max(15, min(600, int(payload.get("timeout_sec") or cfg.get("pretool_timeout_sec", 120))))
         timeout_action = str(cfg.get("pretool_timeout_action") or "deny").strip().lower()
         if timeout_action not in ("deny", "ask"):
@@ -5382,6 +5513,9 @@ class NotifierApp:
             return 200, {"ok": True, "decision": "allow", "status": "offline", "handoff_desktop": True}
 
         used_bot_id = _bot_resolve_live_id(self._wecom_bot, target_bot_id, allow_primary_fallback=True, cfg=cfg)
+        is_group_q = _is_group_chat_target(target_chatid, cfg=cfg, route_info=route_info)
+        initiator_uid = str(payload.get("initiator_userid") or route_info.get("sender_userid") or "").strip()
+        allow_group_collab = bool(payload.get("allow_group_collab", False))
         try:
             raw_to = int(payload.get("timeout_sec") or cfg.get("ask_question_sync_timeout_sec", 300))
         except (TypeError, ValueError):
@@ -5430,6 +5564,10 @@ class NotifierApp:
                 "privacy_mode": privacy_mode,
                 "multi_select": q_multi,
                 "source_kind": "ask_question_sync",
+                "initiator_userid": initiator_uid,
+                "chat_type": "group" if is_group_q else "single",
+                "is_group": is_group_q,
+                "allow_group_collab": allow_group_collab,
             }
             try:
                 ask_params = inspect.signature(self._gate.create_ask).parameters
@@ -5441,11 +5579,21 @@ class NotifierApp:
             pending = self._gate.create_ask(**ask_kwargs)
             self._post_ui(self._refresh_tasks_panel)
 
+            group_hint = (
+                (
+                    f"（群内授权成员可答，请点卡片、引用或带 #{pending.req_id} 作答）"
+                    if allow_group_collab
+                    else f"（群内请点卡片、引用本消息或带 #{pending.req_id} 作答）"
+                )
+                if is_group_q
+                else ""
+            )
+
             if privacy_mode:
                 md_lines = [
                     f"💬 **对话需要你做选择** · `{pending.req_id}`{sid_tag}",
                     "🔒 当前已开启隐私模式，项目名称与问题选项已隐藏。",
-                    f"👉 请点击下方卡片「查看提问内容」，或回复 `查看 {pending.req_id}` 展开选择（{step_timeout}秒超时将自动转回电脑端，回复「转回电脑端」立即交回桌面）。",
+                    f"👉 请点击下方卡片「查看提问内容」，或回复 `查看 {pending.req_id}` 展开选择（{step_timeout}秒超时将自动转回电脑端，回复「转回电脑端」立即交回桌面）。{group_hint}",
                 ]
             else:
                 ws_tag = f" · 📁{ws_display}" if ws_display else ""
@@ -5463,15 +5611,16 @@ class NotifierApp:
                     and len(q_options) >= 2
                     and (q_multi or len(q_options) > 5)
                 )
+                multi_ex = format_multi_select_example(len(q_options))
                 if q_multi and q_options:
                     if use_vote_now:
                         hint = (
-                            f"👉 请在下方多选卡片中勾选后提交，或回复逗号分隔序号（如 `1,3`）/ 自定义文字；"
+                            f"👉 请在下方多选卡片中勾选后提交，或回复逗号分隔序号（如 `{multi_ex}`）/ 自定义文字；"
                             f"回复「转回电脑端」或 {step_timeout}秒超时后将自动在桌面弹窗显示"
                         )
                     else:
                         hint = (
-                            f"👉 请回复逗号分隔序号（如 `1,3`）或自定义文字；"
+                            f"👉 请回复逗号分隔序号（如 `{multi_ex}`）或自定义文字；"
                             f"回复「转回电脑端」或 {step_timeout}秒超时后将自动在桌面弹窗显示"
                         )
                 elif q_options:
@@ -5490,6 +5639,8 @@ class NotifierApp:
                         f"👉 请直接回复文字或语音作答；"
                         f"回复「转回电脑端」或 {step_timeout}秒超时后将自动在桌面弹窗显示"
                     )
+                if group_hint:
+                    hint = f"{hint}{group_hint}"
                 md_lines.append(f"\n{hint}")
 
             delivery_unconfirmed = False
@@ -5570,6 +5721,9 @@ class NotifierApp:
                                 privacy_mode=privacy_mode,
                                 include_workspace=include_ws,
                                 cancel_text="转回电脑端",
+                                multi_select=q_multi,
+                                is_group=is_group_q,
+                                allow_group_collab=allow_group_collab,
                             )
                             pending.card_task_id = str(fallback_card.get("task_id") or "")
                             card_sent, card_detail, actual_card_bid, card_res = _bot_send_template_card_with_outcome(
@@ -5589,7 +5743,10 @@ class NotifierApp:
                             options=q_options,
                             req_id=pending.req_id,
                             remaining_sec=step_timeout,
+                            multi_select=q_multi,
                             privacy_mode=False,
+                            is_group=is_group_q,
+                            allow_group_collab=allow_group_collab,
                         )
                         pending.card_task_id = str(card.get("task_id") or "")
                         card_sent, card_detail, actual_card_bid, card_res = _bot_send_template_card_with_outcome(
@@ -5612,6 +5769,9 @@ class NotifierApp:
                             privacy_mode=privacy_mode,
                             include_workspace=include_ws,
                             cancel_text="转回电脑端",
+                            multi_select=q_multi,
+                            is_group=is_group_q,
+                            allow_group_collab=allow_group_collab,
                         )
                         pending.card_task_id = str(card.get("task_id") or "")
                         card_sent, card_detail, actual_card_bid, card_res = _bot_send_template_card_with_outcome(
@@ -5731,18 +5891,11 @@ class NotifierApp:
                 last_responder = str(wait_res.get("responder_userid") or "")
 
         # All questions answered on WeCom -> inject user's exact selection back into the conversation in-place!
-        reason_lines = [
-            "[企业微信远程选择结果] 用户已在企业微信中直接完成了本次 ask_question 的选择，"
-            "请勿再次调用 ask_question，请直接按以下选择继续执行："
-        ]
         answers_summary: list[dict[str, Any]] = []
         for qi, (q_obj, ans_res) in enumerate(collected, 1):
             q_one = " ".join(str(q_obj.get("question") or "").split())[:140]
             ans_txt = str(ans_res.get("answer") or "").strip()
             rmode = str(ans_res.get("reply_mode") or "")
-            custom_tag = " (自定义回复)" if rmode in ("text", "voice") else ""
-            reason_lines.append(f"Q{qi}: {q_one}")
-            reason_lines.append(f"A{qi}{custom_tag}: {ans_txt}")
             answers_summary.append(
                 {
                     "question": q_one,
@@ -5752,7 +5905,69 @@ class NotifierApp:
                     "reply_mode": rmode,
                 }
             )
-        final_reason = "\n".join(reason_lines)
+        ok_fit, final_reason = format_ask_question_sync_reason(
+            answers_summary,
+            max_chars=ASK_QUESTION_SYNC_MAX_REASON_CHARS,
+        )
+        if not ok_fit:
+            overflow_notice = (
+                f"⚠️ 本次多题回复总长度超过电脑端同步上限（{ASK_QUESTION_SYNC_MAX_REASON_CHARS} 字），"
+                "为避免遗漏答案，已转回电脑端弹窗继续确认。"
+            )
+            try:
+                _bot_send_proactive(
+                    self._wecom_bot,
+                    overflow_notice,
+                    chatid_override=target_chatid,
+                    conv_id=conv_id,
+                    bot_id=used_bot_id,
+                    allow_primary_fallback=True,
+                )
+            except Exception:
+                pass
+            overflow_detail = "回复超长已转回电脑端，未截断"
+            add_history_entry(
+                {
+                    "event_name": "AskQuestionSync",
+                    "status": "转回电脑",
+                    "channel": "企业微信长连接",
+                    "workspace": "隐私保护" if privacy_mode else ws_name,
+                    "summary": (
+                        f"隐私选择超长已转回电脑 ({total_q}题)"
+                        if privacy_mode
+                        else f"回复超长已转回电脑端 ({total_q}题)"
+                    ),
+                    "detail": overflow_detail,
+                    "title": "对话选择同步（转回电脑端）",
+                    "message": (
+                        f"{overflow_notice}（隐私模式已隐藏问题与回答）"
+                        if privacy_mode
+                        else overflow_notice
+                    ),
+                    "resend_message": "",
+                    "target_chatid": target_chatid,
+                    "source_chatid": target_chatid,
+                    "sender_userid": last_responder,
+                    "bot_id": used_bot_id,
+                    "conversation_id": conv_id,
+                    "remaining_chunks": [],
+                    "pending_retry": False,
+                }
+            )
+            self._post_ui(self._reload_history_table)
+            self._post_ui(self._refresh_tasks_panel)
+            self._post_ui(lambda d=overflow_detail: self.lbl_footer.configure(text=f"对话选择同步结束：{d}"))
+            append_log(
+                f"[AskQuestionSync] 多题回复总长度超过 {ASK_QUESTION_SYNC_MAX_REASON_CHARS} 字上限，已转回电脑端避免截断"
+            )
+            return 200, {
+                "ok": True,
+                "decision": "allow",
+                "status": "reason_too_long",
+                "handoff_desktop": True,
+                "answers": answers_summary,
+            }
+
         first_ans_preview = str(collected[0][1].get("answer") or "")[:40]
         hist_detail = f"已在企业微信完成 {total_q} 项选择并回传原对话"
 
@@ -5900,6 +6115,14 @@ class NotifierApp:
             allow_primary_fallback=allow_fb_ask,
             cfg=cfg,
         )
+        route_info = (
+            get_conversation_route(conv_id)
+            if conv_id
+            else {"source_chatid": "", "sender_userid": "", "bot_id": ""}
+        )
+        is_group_q = _is_group_chat_target(target_chatid, cfg=cfg, route_info=route_info)
+        initiator_uid = str(payload.get("initiator_userid") or route_info.get("sender_userid") or "").strip()
+        allow_group_collab = bool(payload.get("allow_group_collab", False))
         privacy_mode = bool(cfg.get("privacy_mode", False))
         include_ws = (not privacy_mode) and bool(cfg.get("include_workspace", True))
         ws_display = ws_name if include_ws else ""
@@ -5916,25 +6139,39 @@ class NotifierApp:
             "bot_id": used_bot_id,
             "timeout_sec": timeout_sec,
             "privacy_mode": privacy_mode,
+            "multi_select": multi_select,
+            "initiator_userid": initiator_uid,
+            "chat_type": "group" if is_group_q else "single",
+            "is_group": is_group_q,
+            "allow_group_collab": allow_group_collab,
         }
         try:
             ask_params = inspect.signature(self._gate.create_ask).parameters
             has_ask_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values())
-            if has_ask_varkw or "multi_select" in ask_params:
-                ask_kwargs["multi_select"] = multi_select
+            if not has_ask_varkw:
+                ask_kwargs = {k: v for k, v in ask_kwargs.items() if k in ask_params}
         except (TypeError, ValueError):
-            ask_kwargs["multi_select"] = multi_select
+            pass
         pending = self._gate.create_ask(**ask_kwargs)
         self._post_ui(self._refresh_tasks_panel)
 
         sid = conv_id[:8] if conv_id else ""
         sid_tag = f" (#{sid})" if sid else ""
+        group_hint = (
+            (
+                f"（群内授权成员可答，请点卡片、引用或带 #{pending.req_id} 作答）"
+                if allow_group_collab
+                else f"（群内请点卡片、引用本消息或带 #{pending.req_id} 作答）"
+            )
+            if is_group_q
+            else ""
+        )
         if privacy_mode:
             # P1 #8: Privacy mode sends a no-content alert; user explicitly taps card or replies '查看 <req_id>'
             md_lines = [
                 f"❓ **Agent 有一条新提问** · `{pending.req_id}`{sid_tag}",
                 "🔒 当前已开启隐私模式，项目名称、背景上下文和问题正文已隐藏。",
-                f"👉 请点击下方卡片「查看提问内容」，或回复 `查看 {pending.req_id}` 展开并作答（{timeout_sec}秒超时，回复「取消提问」放弃）。",
+                f"👉 请点击下方卡片「查看提问内容」，或回复 `查看 {pending.req_id}` 展开并作答（{timeout_sec}秒超时，回复「取消提问」放弃）。{group_hint}",
             ]
         else:
             ws_tag = f" · 📁{ws_display}" if ws_display else ""
@@ -5946,26 +6183,29 @@ class NotifierApp:
                 md_lines.append("")
                 for idx, opt in enumerate(options, 1):
                     md_lines.append(f"{idx}. {opt}")
+            multi_ex = format_multi_select_example(len(options))
             if multi_select and options:
                 will_use_vote_card = bool(cfg.get("wecom_bot_interactive_cards", True)) and bool(
                     cfg.get("wecom_bot_advanced_cards", True)
                 )
                 if will_use_vote_card:
                     if allow_free_text:
-                        hint = f"👉 请在下方多选复选框卡片中勾选后提交，或回复逗号分隔序号（如 `1,3`）/ 自定义文字（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
+                        hint = f"👉 请在下方多选复选框卡片中勾选后提交，或回复逗号分隔序号（如 `{multi_ex}`）/ 自定义文字（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
                     else:
-                        hint = f"👉 请在下方多选复选框卡片中勾选后提交，或回复逗号分隔序号（如 `1,3`，范围 1~{len(options)}，多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
+                        hint = f"👉 请在下方多选复选框卡片中勾选后提交，或回复逗号分隔序号（如 `{multi_ex}`，范围 1~{len(options)}，多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
                 else:
                     if allow_free_text:
-                        hint = f"👉 请回复逗号分隔序号（如 `1,3`）或自定义文字（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
+                        hint = f"👉 请回复逗号分隔序号（如 `{multi_ex}`）或自定义文字（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
                     else:
-                        hint = f"👉 请回复逗号分隔序号（如 `1,3`，范围 1~{len(options)}，多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
+                        hint = f"👉 请回复逗号分隔序号（如 `{multi_ex}`，范围 1~{len(options)}，多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
             elif options and allow_free_text:
                 hint = f"👉 点击下方卡片选项，或直接回复序号 / 文字 / 语音（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
             elif options:
                 hint = f"👉 请点击下方卡片选项或回复序号 1~{len(options)}（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
             else:
                 hint = f"👉 请直接发送文字或语音回复该问题（多任务时带 `#{pending.req_id}`，{timeout_sec}秒超时，回复「取消提问」放弃）"
+            if group_hint:
+                hint = f"{hint}{group_hint}"
             md_lines.append(f"\n{hint}")
 
         delivery_unconfirmed = False
@@ -6036,6 +6276,9 @@ class NotifierApp:
                             allow_free_text=allow_free_text,
                             privacy_mode=privacy_mode,
                             include_workspace=include_ws,
+                            multi_select=multi_select,
+                            is_group=is_group_q,
+                            allow_group_collab=allow_group_collab,
                         )
                         pending.card_task_id = str(fallback_card.get("task_id") or "")
                         card_sent, card_detail, actual_card_bid, card_res = _bot_send_template_card_with_outcome(
@@ -6057,6 +6300,9 @@ class NotifierApp:
                         allow_free_text=allow_free_text,
                         privacy_mode=privacy_mode,
                         include_workspace=include_ws,
+                        multi_select=multi_select,
+                        is_group=is_group_q,
+                        allow_group_collab=allow_group_collab,
                     )
                     pending.card_task_id = str(card.get("task_id") or "")
                     card_sent, card_detail, actual_card_bid, card_res = _bot_send_template_card_with_outcome(
@@ -6383,7 +6629,7 @@ class NotifierApp:
                 msg_lines.append(f"\n> ℹ️ 共检测到 {len(wc_questions)} 个问题，下方先展示第 1 题；也可长按引用本消息一并回复。")
             if q0_multi:
                 msg_lines.append(
-                    "\n👉 请在下方多选卡片中勾选提交，或长按引用本消息回复序号（如 `1,3`）/ 自定义内容"
+                    f"\n👉 请在下方多选卡片中勾选提交，或长按引用本消息回复序号（如 `{format_multi_select_example(len(wc_opts))}`）/ 自定义内容"
                 )
             else:
                 msg_lines.append(
@@ -7474,6 +7720,13 @@ class NotifierApp:
         has_reformat_src = bool(
             event.get("status_label") or event.get("latest_reply") or event.get("conversation_title")
         )
+        has_body_reformat_src = (
+            ("latest_reply" in event)
+            or bool(event.get("error"))
+            or (ev_name == "SessionStart")
+        )
+        preserved_body = _is_preserved_body_pkg(pkg)
+        undeliv_id = str(pkg.get("undelivered_id") or "").strip()
         if is_project_bot_route:
             prev_slot = int(event.get("conv_slot") or 0)
             event["conv_slot"] = 0
@@ -7487,7 +7740,7 @@ class NotifierApp:
                     title=str(event.get("conversation_title") or ""),
                     project_id=str(event.get("project_id") or ""),
                 )
-            if (needs_slot_reformat or prev_slot != 0) and has_reformat_src and not _is_manual_edited_pkg(pkg):
+            if (needs_slot_reformat or prev_slot != 0) and (not preserved_body) and has_body_reformat_src:
                 message = format_notification_text(event, cfg, readonly=True)
         elif ev_cid and (not force_send) and ev_name in ("Stop", "SessionStart") and not event.get("is_subagent"):
             record_conversation_meta(
@@ -7502,7 +7755,7 @@ class NotifierApp:
             needs_slot_reformat = bool(event.pop("_needs_slot_reformat", False))
             if assigned_slot and assigned_slot != prev_slot:
                 event["conv_slot"] = assigned_slot
-                if needs_slot_reformat and has_reformat_src:
+                if needs_slot_reformat and (not preserved_body) and has_body_reformat_src:
                     message = format_notification_text(event, cfg, readonly=True)
         if (not message.strip()) and has_reformat_src:
             message = format_notification_text(event, cfg, readonly=True)
@@ -7515,8 +7768,24 @@ class NotifierApp:
             vis_inv = resolve_visible_event_fields(event, eff_cfg)
             priv_inv = bool(vis_inv["privacy_mode"])
             if priv_inv and not _is_manual_edited_pkg(pkg):
-                message = format_notification_text(event, eff_cfg, readonly=True)
-                title = vis_inv["status_label"]
+                if undeliv_id:
+                    ud_inv_item = {
+                        "event_name": ev_name,
+                        "status_label": event.get("status_label") or "",
+                        "title": pkg.get("title") or "",
+                        "conversation_id": ev_cid,
+                        "timestamp": event.get("timestamp") or "",
+                        "privacy_mode": True,
+                        "enqueued_privacy_mode": True,
+                    }
+                    safe_sl_inv = _pick_safe_privacy_status_label(ud_inv_item)
+                    event["status_label"] = safe_sl_inv
+                    vis_inv = resolve_visible_event_fields(event, eff_cfg)
+                    message, _, _, _ = render_undelivered_item_for_send(ud_inv_item, eff_cfg)
+                    title = safe_sl_inv
+                else:
+                    message = format_notification_text(event, eff_cfg, readonly=True)
+                    title = vis_inv["status_label"]
             raw_sum_inv = _safe_first_line(
                 event.get("conversation_title") or event.get("task_desc") or message or title,
                 fallback=vis_inv["status_label"],
@@ -7569,9 +7838,25 @@ class NotifierApp:
         include_ws = bool(vis["include_workspace"])
         include_task = bool(vis["include_task_desc"])
         if privacy_mode and not _is_manual_edited_pkg(pkg):
-            message = format_notification_text(event, eff_cfg, readonly=True)
-            title = vis["status_label"]
-        elif policy.get("mode_overrides_format") and (not _is_manual_edited_pkg(pkg)) and has_reformat_src:
+            if undeliv_id:
+                ud_priv_item = {
+                    "event_name": ev_name,
+                    "status_label": event.get("status_label") or "",
+                    "title": pkg.get("title") or "",
+                    "conversation_id": ev_cid,
+                    "timestamp": event.get("timestamp") or "",
+                    "privacy_mode": True,
+                    "enqueued_privacy_mode": True,
+                }
+                safe_sl_ud = _pick_safe_privacy_status_label(ud_priv_item)
+                event["status_label"] = safe_sl_ud
+                vis = resolve_visible_event_fields(event, eff_cfg)
+                message, _, _, _ = render_undelivered_item_for_send(ud_priv_item, eff_cfg)
+                title = safe_sl_ud
+            else:
+                message = format_notification_text(event, eff_cfg, readonly=True)
+                title = vis["status_label"]
+        elif policy.get("mode_overrides_format") and (not preserved_body) and has_body_reformat_src:
             message = format_notification_text(event, eff_cfg, readonly=True)
 
         raw_summary = _safe_first_line(
@@ -7738,10 +8023,10 @@ class NotifierApp:
                     if is_error_ev
                     else ("🟠 后台任务等你确认" if is_confirm_ev else "🔇 后台任务已完成")
                 )
-                if (not _is_manual_edited_pkg(pkg)) and message and not message.startswith(bg_tag):
+                is_chunk_resend = bool(undeliv_id) and bool(pkg.get("prior_chunks"))
+                if (not preserved_body) and (not is_chunk_resend) and message and not message.startswith(bg_tag):
                     message = f"{bg_tag}\n{message}"
 
-        undeliv_id = str(pkg.get("undelivered_id") or "").strip()
         compact_btns = bool(policy.get("compact_buttons", False))
         if _bot_is_connected(self._wecom_bot, target_bot_id, allow_primary_fallback=allow_fb, cfg=cfg):
             was_condensed = (
@@ -7944,9 +8229,31 @@ class NotifierApp:
                 "remaining_chunks": send_res.get("remaining_chunks") or [],
             }
             # P1 #6 & #9 & Bug 8: Update 4-state undelivered record strictly by per-chunk delivery outcome
+            preserved_unconfirmed = [
+                str(c) for c in (pkg.get("preserved_unconfirmed_chunks") or []) if str(c or "").strip()
+            ]
             if undeliv_id:
                 if res["ok"]:
-                    remove_wecom_undelivered({undeliv_id})
+                    if preserved_unconfirmed:
+                        safe_part_reason = sanitize_undelivered_reason(
+                            "未发送分段已补发完成，仍有未确认分段待核对",
+                            privacy_mode=privacy_mode,
+                        )
+                        update_wecom_undelivered(
+                            undeliv_id,
+                            {
+                                "delivery_state": "unconfirmed",
+                                "chunks": preserved_unconfirmed,
+                                "chunk_states": ["unconfirmed"] * len(preserved_unconfirmed),
+                                "text": "\n\n".join(preserved_unconfirmed),
+                                "reason": safe_part_reason,
+                                "sending_started_at": 0.0,
+                                "privacy_mode": privacy_mode,
+                                "privacy_masked": privacy_mode,
+                            },
+                        )
+                    else:
+                        remove_wecom_undelivered({undeliv_id})
                 else:
                     existing_ud = next(
                         (x for x in load_wecom_undelivered() if str(x.get("id") or "").strip() == undeliv_id),
@@ -7979,6 +8286,10 @@ class NotifierApp:
                         prior_chunks=prior_ck,
                         prior_chunk_states=prior_cs,
                     )
+                    if preserved_unconfirmed:
+                        kept_chunks = list(preserved_unconfirmed) + list(kept_chunks)
+                        kept_chunk_states = (["unconfirmed"] * len(preserved_unconfirmed)) + list(kept_chunk_states)
+                        new_state = "unconfirmed"
                     raw_ud_reason = res["detail"] or (
                         "已发出但未收到企微回执，请核对后再决定是否重发"
                         if new_state == "unconfirmed"
@@ -8043,9 +8354,15 @@ class NotifierApp:
                 "remaining_chunks": [],
             }
             if undeliv_id:
+                preserved_unconfirmed_off = [
+                    str(c) for c in (pkg.get("preserved_unconfirmed_chunks") or []) if str(c or "").strip()
+                ]
                 restore_st = (
                     "unconfirmed"
-                    if str(pkg.get("prior_delivery_state") or "").lower() == "unconfirmed"
+                    if (
+                        preserved_unconfirmed_off
+                        or str(pkg.get("prior_delivery_state") or "").lower() == "unconfirmed"
+                    )
                     else "unsent"
                 )
                 safe_off_reason = sanitize_undelivered_reason(res["detail"], privacy_mode=privacy_mode)
@@ -9573,7 +9890,7 @@ class NotifierApp:
                 row_tags.append("status_good")
             elif st_val == "失败":
                 row_tags.append("status_bad")
-            elif st_val in ("未确认", "部分成功", "断线暂存"):
+            elif st_val in ("未确认", "部分成功", "断线暂存", "转回电脑"):
                 row_tags.append("status_warn")
             elif st_val == "跳过":
                 row_tags.append("status_muted")
@@ -10177,25 +10494,35 @@ class NotifierApp:
         try:
             enqueued_cnt = 0
             skipped_dup_cnt = 0
+            cur_cfg = load_config()
+            cur_priv = bool(cur_cfg.get("privacy_mode", False))
             for item in reversed(eligible):
                 rid = item.get("id")
                 if not self._try_claim_resend_id(rid):
                     skipped_dup_cnt += 1
                     continue
+                item_priv = cur_priv or is_undelivered_item_private(item, cur_cfg)
                 try:
                     self._send_queue.put(
                         {
-                            "title": item.get("title") or "Antigravity 重发消息",
+                            "title": "隐私保护通知" if item_priv else (item.get("title") or "Antigravity 重发消息"),
                             "message": str(item.get("resend_message") or ""),
                             "resend_id": rid,
                             "target_chatid": str(item.get("target_chatid") or ""),
                             "target_bot_id": str(item.get("bot_id") or "").strip(),
                             "force_send": True,
+                            "preserve_message": True,
+                            "privacy_mode": item_priv,
+                            "enqueued_privacy_mode": item_priv,
+                            "privacy_masked": item_priv,
                             "event": {
                                 "event_name": item.get("event_name", "Stop"),
-                                "workspace_name": item.get("workspace", ""),
-                                "task_desc": item.get("summary", ""),
+                                "workspace_name": "" if item_priv else item.get("workspace", ""),
+                                "task_desc": "" if item_priv else item.get("summary", ""),
                                 "conversation_id": item.get("conversation_id", ""),
+                                "privacy_mode": item_priv,
+                                "enqueued_privacy_mode": item_priv,
+                                "privacy_masked": item_priv,
                             },
                         }
                     )
@@ -10405,7 +10732,9 @@ class NotifierApp:
 
         utree.bind("<<TreeviewSelect>>", _on_sel)
 
-        def _enqueue_undelivered(chosen: list[dict[str, Any]]) -> None:
+        def _enqueue_undelivered(chosen: list[dict[str, Any]], *, unsent_only: bool = False) -> None:
+            if unsent_only:
+                chosen = [x for x in chosen if _item_has_unsent_chunks(x)]
             if not chosen:
                 messagebox.showinfo(APP_NAME, "请先选择要补发的记录。", parent=dlg)
                 return
@@ -10443,7 +10772,13 @@ class NotifierApp:
                 return
 
             active_bid = self._get_active_bot_id(self.cfg)
-            unconf_items = [x for x in sendable if str(x.get("delivery_state") or "").lower() == "unconfirmed"]
+            cur_cfg_warn = load_config()
+            unconf_items = [
+                x
+                for x in sendable
+                if str(x.get("delivery_state") or "").lower() == "unconfirmed"
+                and (not unsent_only or is_undelivered_item_private(x, cur_cfg_warn))
+            ]
             unowned = [x for x in sendable if not str(x.get("target_chatid") or "").strip()]
             warn_parts: list[str] = []
             if unsendable:
@@ -10476,45 +10811,14 @@ class NotifierApp:
 
             cur_cfg_enq = load_config()
             for it in claimed:
-                it_priv = is_undelivered_item_private(it, cur_cfg_enq)
-                if it_priv:
-                    redacted_body, _red_chunks, _safe_r, _ = render_undelivered_item_for_send(it, cur_cfg_enq)
-                    body_send = redacted_body
-                    raw_chunks_it: list[str] = []
-                    raw_cstates_it: list[str] = []
-                else:
-                    rem_chunks = it.get("chunks") if isinstance(it.get("chunks"), list) else []
-                    body_send = "\n\n".join(str(c) for c in rem_chunks) if rem_chunks else str(it.get("text") or "")
-                    raw_chunks_it = list(rem_chunks)
-                    raw_cstates_it = list(it.get("chunk_states") or []) if isinstance(it.get("chunk_states"), list) else []
                 uid_it = str(it.get("id") or "")
-                safe_sl_it = str(it.get("status_label") or (it.get("title") if it_priv else "") or "任务更新")
-                self._send_queue.put(
-                    {
-                        "title": (safe_sl_it if it_priv else (it.get("title") or "断线补发通知")),
-                        "message": body_send,
-                        "target_chatid": str(it.get("target_chatid") or ""),
-                        "target_bot_id": str(it.get("bot_id") or "").strip(),
-                        "force_send": True,
-                        "undelivered_id": uid_it,
-                        "prior_delivery_state": prior_states.get(uid_it, "unsent"),
-                        "prior_chunks": raw_chunks_it,
-                        "prior_chunk_states": raw_cstates_it,
-                        "enqueued_privacy_mode": it_priv,
-                        "privacy_mode": it_priv,
-                        "privacy_masked": it_priv,
-                        "event": {
-                            "event_name": it.get("event_name", "Stop"),
-                            "workspace_name": "" if it_priv else it.get("workspace", ""),
-                            "task_desc": "" if it_priv else it.get("summary", ""),
-                            "status_label": safe_sl_it,
-                            "conversation_id": it.get("conversation_id", ""),
-                            "enqueued_privacy_mode": it_priv,
-                            "privacy_mode": it_priv,
-                            "privacy_masked": it_priv,
-                        },
-                    }
+                pkg_it = _build_undelivered_resend_pkg(
+                    it,
+                    cur_cfg_enq,
+                    prior_state=prior_states.get(uid_it, "unsent"),
+                    unsent_only=unsent_only,
                 )
+                self._send_queue.put(pkg_it)
             skip_note = f"（已跳过 {len(skipped_sending)} 条发送中项）" if skipped_sending else ""
             self.lbl_footer.configure(text=f"已将 {len(claimed)} 条断线暂存通知加入补发队列{skip_note}")
             _refresh_list()
@@ -10544,7 +10848,10 @@ class NotifierApp:
         ttk.Button(
             bbar,
             text="仅补发未发送项",
-            command=lambda: _enqueue_undelivered([x for x in state["items"] if str(x.get("delivery_state") or "unsent").lower() == "unsent"]),
+            command=lambda: _enqueue_undelivered(
+                [x for x in state["items"] if _item_has_unsent_chunks(x)],
+                unsent_only=True,
+            ),
         ).pack(side=tk.LEFT, padx=(0, gap))
         ttk.Button(bbar, text="补发全部", command=lambda: _enqueue_undelivered(list(state["items"]))).pack(side=tk.LEFT, padx=(0, gap))
         ttk.Button(bbar, text="删除选中", style="Danger.TButton", command=_delete_sel).pack(side=tk.LEFT, padx=(0, gap))

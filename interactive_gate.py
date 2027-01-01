@@ -815,27 +815,53 @@ def _is_system_bypass_command(text: str) -> bool:
     return False
 
 
-_OPTION_PICK_RE = re.compile(r"^(?:选|选择|选项|第)?\s*([1-9]\d?)\s*(?:个|项|号)?$")
-_MULTI_OPT_ITEM = r"(?:选项|第)?\s*[1-9]\d?\s*(?:个|项|号)?"
+_OPTION_PICK_RE = re.compile(r"^(?:选|选择|选项|第)?\s*([0-9]{1,2})\s*(?:个|项|号)?$")
+_MULTI_OPT_ITEM = r"(?:选项|第)?\s*[0-9]{1,2}\s*(?:个|项|号)?"
 _MULTI_OPT_SEP = r"(?:[\s,，、;；]+(?:(?:和|与|及|以及|跟|还有)\s*)?|\s*(?:和|与|及|以及|跟|还有)\s*)"
 _MULTI_OPTION_PICK_RE = re.compile(
     rf"^(?:(?:选|选择)\s*)?{_MULTI_OPT_ITEM}(?:{_MULTI_OPT_SEP}{_MULTI_OPT_ITEM})+$"
 )
 
 
+def format_multi_select_example(option_count: int) -> str:
+    """Return a valid in-range multi-select reply example for the given option count."""
+    n = int(option_count or 0)
+    if n <= 1:
+        return "1"
+    if n == 2:
+        return "1,2"
+    return "1,3"
+
+
+def parse_multi_option_reply(norm: str, max_option: int) -> tuple[list[int], list[int]]:
+    """Parse numeric or spoken Chinese multi-select choices into (valid_unique, out_of_range_unique)."""
+    text = str(norm or "").strip().strip("。.!！,，、 ")
+    if max_option <= 0 or not text or not _MULTI_OPTION_PICK_RE.match(text):
+        return [], []
+    parsed_nums = [int(tok) for tok in re.findall(r"[0-9]{1,2}", text)]
+    if not parsed_nums:
+        return [], []
+    valid_unique: list[int] = []
+    bad_unique: list[int] = []
+    seen_valid: set[int] = set()
+    seen_bad: set[int] = set()
+    for n in parsed_nums:
+        if 1 <= n <= max_option:
+            if n not in seen_valid:
+                seen_valid.add(n)
+                valid_unique.append(n)
+        else:
+            if n not in seen_bad:
+                seen_bad.add(n)
+                bad_unique.append(n)
+    return valid_unique, bad_unique
+
+
 def _parse_multi_option_indices(norm: str, max_option: int) -> list[int]:
     """Parse numeric or spoken Chinese multi-select choices (e.g. '1,3', '选1和3', '第1和第3个', '选择1、2和4')."""
-    if max_option <= 0 or not norm or not _MULTI_OPTION_PICK_RE.match(norm):
+    valid_multi, bad_multi = parse_multi_option_reply(norm, max_option)
+    if bad_multi:
         return []
-    parsed_nums = [int(tok) for tok in re.findall(r"[0-9]{1,2}", norm)]
-    if not parsed_nums or not all(1 <= n <= max_option for n in parsed_nums):
-        return []
-    valid_multi: list[int] = []
-    seen_multi: set[int] = set()
-    for n in parsed_nums:
-        if n not in seen_multi:
-            seen_multi.add(n)
-            valid_multi.append(n)
     return valid_multi
 _INLINE_GATE_REQ_RE = re.compile(
     r"^(?:(?:查看提问|查看问题|查看内容|展开提问|查看|展开|看)\s+)?[#＃]?((?:apv|ask)_[0-9a-fA-F]{6,24})(?:[\s:：,，]+(.*))?$",
@@ -947,6 +973,14 @@ class PendingAsk:
     multi_select: bool = False
     selected_indices: list[int] = field(default_factory=list)
     source_kind: str = "ask"  # "ask" | "ask_question_sync"
+    initiator_userid: str = ""
+    chat_type: str = ""
+    is_group: bool = False
+    allow_group_collab: bool = False
+    dm_revealed_users: set[str] = field(default_factory=set)
+    public_revealed: bool = False
+    public_reveal_confirm_userid: str = ""
+    public_reveal_confirm_at: float = 0.0
 
     @property
     def deadline(self) -> float:
@@ -957,6 +991,7 @@ class InteractiveGateManager:
     """Thread-safe coordinator for pending PreToolUse approvals and active /ask questions."""
 
     SESSION_EXEMPT_TTL_SEC: float = 8 * 3600.0
+    PUBLIC_REVEAL_CONFIRM_TTL_SEC: float = 120.0
     TOMBSTONE_MAX_ENTRIES: int = 500
     TOMBSTONE_TTL_SEC: float = 24 * 3600.0
 
@@ -967,6 +1002,7 @@ class InteractiveGateManager:
         self._asks: dict[str, PendingAsk] = {}
         self._session_exempt_convs: dict[str, float] = {}
         self._session_exempt_bots: dict[str, str] = {}
+        self._session_exempt_meta: dict[str, dict[str, Any]] = {}
         self._resolved_approval_tombstones: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._shutting_down: bool = False
 
@@ -989,45 +1025,158 @@ class InteractiveGateManager:
             if (t_now - float(granted_at or 0.0)) > ttl:
                 self._session_exempt_convs.pop(cid, None)
                 self._session_exempt_bots.pop(cid, None)
+                self._session_exempt_meta.pop(cid, None)
+        for cid in list(self._session_exempt_meta.keys()):
+            if cid not in self._session_exempt_convs:
+                self._session_exempt_meta.pop(cid, None)
 
-    def is_session_exempt(self, conv_id: str) -> bool:
+    def _exemption_bot_id_unlocked(self, cid: str) -> str:
+        meta = self._session_exempt_meta.get(cid) or {}
+        return str(meta.get("bot_id", self._session_exempt_bots.get(cid, "")) or "").strip()
+
+    def is_session_exempt(
+        self,
+        conv_id: str,
+        *,
+        bot_id: str | None = None,
+        chatid: str | None = None,
+        allowed_users: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> bool:
         cid = str(conv_id or "").strip()
         if not cid:
             return False
         with self._lock:
             self._prune_expired_exemptions_unlocked()
-            return cid in self._session_exempt_convs
+            if cid not in self._session_exempt_convs:
+                return False
+            meta = self._session_exempt_meta.get(cid) or {}
+            if bot_id is not None:
+                rec_bot = str(meta.get("bot_id", self._session_exempt_bots.get(cid, "")) or "").strip()
+                req_bot = str(bot_id or "").strip()
+                if rec_bot != req_bot:
+                    return False
+            if chatid is not None:
+                req_chat = str(chatid or "").strip()
+                if req_chat:
+                    rec_chat = str(meta.get("chatid") or "").strip()
+                    if rec_chat and rec_chat != req_chat:
+                        return False
+            if allowed_users is not None:
+                wl = {str(u).strip().lower() for u in allowed_users if str(u).strip()}
+                if wl:
+                    rec_grantor = str(meta.get("grantor_userid") or "").strip().lower()
+                    if rec_grantor and rec_grantor != "desktop_user" and rec_grantor not in wl:
+                        self._session_exempt_convs.pop(cid, None)
+                        self._session_exempt_bots.pop(cid, None)
+                        self._session_exempt_meta.pop(cid, None)
+                        return False
+            return True
 
-    def grant_session_exempt(self, conv_id: str, bot_id: str = "") -> None:
+    def grant_session_exempt(
+        self,
+        conv_id: str,
+        bot_id: str = "",
+        *,
+        chatid: str = "",
+        grantor_userid: str = "",
+        workspace_name: str = "",
+    ) -> None:
         cid = str(conv_id or "").strip()
         if not cid:
             return
-        with self._lock:
-            self._prune_expired_exemptions_unlocked()
-            self._session_exempt_convs[cid] = time.time()
-            self._session_exempt_bots[cid] = str(bot_id or "").strip()
-
-    def revoke_session_exempt(self, conv_id: str = "", *, bot_id: str = "") -> int:
-        cid = str(conv_id or "").strip()
         bid = str(bot_id or "").strip()
+        chat_clean = str(chatid or "").strip()
+        uid_clean = str(grantor_userid or "").strip()
+        ws_clean = str(workspace_name or "").strip()
+        now = time.time()
+        with self._lock:
+            self._prune_expired_exemptions_unlocked(now)
+            self._session_exempt_convs[cid] = now
+            self._session_exempt_bots[cid] = bid
+            self._session_exempt_meta[cid] = {
+                "conv_id": cid,
+                "bot_id": bid,
+                "chatid": chat_clean,
+                "grantor_userid": uid_clean,
+                "granted_at": now,
+                "expires_at": now + float(self.SESSION_EXEMPT_TTL_SEC),
+                "workspace_name": ws_clean,
+            }
+
+    def revoke_session_exempt(
+        self,
+        conv_id: str = "",
+        *,
+        bot_id: str | None = None,
+        conv_prefix: str = "",
+        all_bots: bool = False,
+    ) -> int:
+        cid = str(conv_id or "").strip()
+        pref = str(conv_prefix or "").strip().lstrip("#＃").lower()
         with self._lock:
             self._prune_expired_exemptions_unlocked()
             if cid:
                 self._session_exempt_bots.pop(cid, None)
+                self._session_exempt_meta.pop(cid, None)
                 return 1 if self._session_exempt_convs.pop(cid, None) is not None else 0
-            if bid:
-                targets = [
-                    k for k in list(self._session_exempt_convs.keys())
-                    if self._session_exempt_bots.get(k, "") == bid
-                ]
+            if pref:
+                targets = [k for k in list(self._session_exempt_convs.keys()) if k.lower().startswith(pref)]
                 for k in targets:
                     self._session_exempt_convs.pop(k, None)
                     self._session_exempt_bots.pop(k, None)
+                    self._session_exempt_meta.pop(k, None)
                 return len(targets)
-            cnt = len(self._session_exempt_convs)
-            self._session_exempt_convs.clear()
-            self._session_exempt_bots.clear()
-            return cnt
+            if all_bots or bot_id is None:
+                cnt = len(self._session_exempt_convs)
+                self._session_exempt_convs.clear()
+                self._session_exempt_bots.clear()
+                self._session_exempt_meta.clear()
+                return cnt
+            bid = str(bot_id or "").strip()
+            targets = [
+                k for k in list(self._session_exempt_convs.keys())
+                if self._exemption_bot_id_unlocked(k) == bid
+            ]
+            for k in targets:
+                self._session_exempt_convs.pop(k, None)
+                self._session_exempt_bots.pop(k, None)
+                self._session_exempt_meta.pop(k, None)
+            return len(targets)
+
+    def list_session_exemption_records(
+        self,
+        *,
+        bot_id: str | None = None,
+        exclude_bot_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        t_now = time.time()
+        filter_bot = str(bot_id or "").strip() if bot_id is not None else None
+        excl_bot = str(exclude_bot_id or "").strip() if exclude_bot_id is not None else None
+        with self._lock:
+            self._prune_expired_exemptions_unlocked(t_now)
+            out: list[dict[str, Any]] = []
+            for cid, granted_at in self._session_exempt_convs.items():
+                meta = self._session_exempt_meta.get(cid) or {}
+                rec_bot = str(meta.get("bot_id", self._session_exempt_bots.get(cid, "")) or "").strip()
+                if filter_bot is not None and rec_bot != filter_bot:
+                    continue
+                if excl_bot is not None and rec_bot == excl_bot:
+                    continue
+                g_at = float(granted_at or meta.get("granted_at") or 0.0)
+                exp_at = float(meta.get("expires_at") or (g_at + float(self.SESSION_EXEMPT_TTL_SEC)))
+                out.append(
+                    {
+                        "conv_id": cid,
+                        "bot_id": rec_bot,
+                        "chatid": str(meta.get("chatid") or "").strip(),
+                        "grantor_userid": str(meta.get("grantor_userid") or "").strip(),
+                        "granted_at": g_at,
+                        "expires_at": exp_at,
+                        "remaining_sec": max(0, int(exp_at - t_now)),
+                        "workspace_name": str(meta.get("workspace_name") or "").strip(),
+                    }
+                )
+            return out
 
     def list_session_exemptions(self, *, bot_id: str = "") -> list[str]:
         bid = str(bot_id or "").strip()
@@ -1036,7 +1185,7 @@ class InteractiveGateManager:
             if bid:
                 return [
                     k for k in self._session_exempt_convs.keys()
-                    if self._session_exempt_bots.get(k, "") == bid
+                    if self._exemption_bot_id_unlocked(k) == bid
                 ]
             return list(self._session_exempt_convs.keys())
 
@@ -1638,8 +1787,13 @@ class InteractiveGateManager:
             item.reason = str(reason or "").strip()
             item.resolved_at = t_now
             if effective_dec == "session" and item.conv_id:
-                self._session_exempt_convs[item.conv_id] = item.resolved_at
-                self._session_exempt_bots[item.conv_id] = item.bot_id
+                self.grant_session_exempt(
+                    item.conv_id,
+                    item.bot_id,
+                    chatid=item.chatid,
+                    grantor_userid=item.responder_userid,
+                    workspace_name=item.workspace_name,
+                )
             if downgraded_no_conv:
                 res_label = "已放行本次（无会话ID，未开启免审）"
             elif effective_dec == "allow":
@@ -2119,10 +2273,18 @@ class InteractiveGateManager:
         privacy_mode: bool = False,
         multi_select: bool = False,
         source_kind: str = "ask",
+        initiator_userid: str = "",
+        chat_type: str = "",
+        is_group: bool = False,
+        allow_group_collab: bool = False,
     ) -> PendingAsk:
         req_id = f"ask_{uuid.uuid4().hex[:10]}"
         clean_opts = [str(o).strip() for o in (options or []) if str(o or "").strip()]
         clean_source = str(source_kind or "ask").strip() or "ask"
+        clean_chat_type = str(chat_type or "").strip().lower()
+        eff_is_group = bool(is_group) or (clean_chat_type == "group")
+        if eff_is_group and not clean_chat_type:
+            clean_chat_type = "group"
         item = PendingAsk(
             req_id=req_id,
             question=str(question or "").strip(),
@@ -2138,6 +2300,10 @@ class InteractiveGateManager:
             privacy_mode=bool(privacy_mode),
             multi_select=bool(multi_select),
             source_kind=clean_source,
+            initiator_userid=str(initiator_userid or "").strip(),
+            chat_type=clean_chat_type,
+            is_group=eff_is_group,
+            allow_group_collab=bool(allow_group_collab),
         )
         with self._lock:
             self._prune_stale_resolved_unlocked()
@@ -2235,6 +2401,67 @@ class InteractiveGateManager:
                 res["error"] = "推送助手正在关闭，提问已中止"
             return res
 
+    @staticmethod
+    def _is_user_authorized_for_ask_unlocked(item: PendingAsk, responder_userid: str) -> bool:
+        if (not item.is_group) or item.allow_group_collab or (not str(item.initiator_userid or "").strip()):
+            return True
+        uid = str(responder_userid or "").strip()
+        if not uid:
+            return False
+        return uid.lower() == str(item.initiator_userid or "").strip().lower()
+
+    @staticmethod
+    def _is_chat_authorized_for_ask_unlocked(item: PendingAsk, clean_chat: str, responder_userid: str) -> bool:
+        if (not clean_chat) or (not item.chatid) or (item.chatid == clean_chat):
+            return True
+        uid = str(responder_userid or "").strip().lower()
+        if item.is_group and uid and clean_chat.lower() == uid and uid in item.dm_revealed_users:
+            return True
+        return False
+
+    @staticmethod
+    def _is_ask_revealed_for_user_unlocked(item: PendingAsk, responder_userid: str) -> bool:
+        if not item.privacy_mode:
+            return True
+        if not item.revealed:
+            return False
+        if not item.is_group:
+            return True
+        if item.public_revealed:
+            return True
+        if not item.dm_revealed_users:
+            return True
+        uid = str(responder_userid or "").strip().lower()
+        return bool(uid and uid in item.dm_revealed_users)
+
+    def _find_dm_revealed_group_ask(
+        self,
+        req_id: str,
+        chatid: str,
+        responder_userid: str,
+        bot_id: str = "",
+    ) -> PendingAsk | None:
+        rid = str(req_id or "").strip().lower()
+        clean_chat = str(chatid or "").strip().lower()
+        uid = str(responder_userid or "").strip().lower()
+        bid = str(bot_id or "").strip()
+        if not rid or not clean_chat or not uid or clean_chat != uid:
+            return None
+        t_now = time.time()
+        with self._lock:
+            self._expire_overdue_strict_unlocked(t_now)
+            for it in self._asks.values():
+                if (
+                    it.status == "pending"
+                    and t_now < it.deadline
+                    and it.req_id.lower() == rid
+                    and it.is_group
+                    and uid in it.dm_revealed_users
+                    and (not bid or not it.bot_id or it.bot_id == bid)
+                ):
+                    return it
+        return None
+
     def resolve_ask_button(
         self,
         req_id: str,
@@ -2251,13 +2478,15 @@ class InteractiveGateManager:
             item = self._asks.get(str(req_id or "").strip())
             if item is None or item.status != "pending":
                 return False, "该提问已超时或已回答", None
-            if clean_chat and item.chatid and item.chatid != clean_chat:
+            if not self._is_chat_authorized_for_ask_unlocked(item, clean_chat, responder_userid):
                 return False, "无权操作其他会话的主动提问", None
             if clean_bot and item.bot_id and item.bot_id != clean_bot:
                 return False, "无权操作其他机器人的主动提问", None
             t_now = time.time()
             if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
                 return False, "该提问已超时失效", None
+            if item.is_group and not self._is_user_authorized_for_ask_unlocked(item, responder_userid):
+                return False, "无权操作：仅提问发起人可作答", None
 
             if tok == "cancel":
                 item.status = "cancelled"
@@ -2269,8 +2498,15 @@ class InteractiveGateManager:
                 cancel_msg = "已转回电脑端" if item.source_kind == "ask_question_sync" else "已取消提问"
                 return True, cancel_msg, item
 
-            if item.privacy_mode and not item.revealed:
+            if item.privacy_mode and not self._is_ask_revealed_for_user_unlocked(item, responder_userid):
                 return False, "请先查看并展开提问内容后再作答", None
+
+            if item.multi_select:
+                return (
+                    False,
+                    f"该题为多选题，请回复如 {format_multi_select_example(len(item.options))} 或在多选卡片勾选后提交",
+                    None,
+                )
 
             if not tok.isdigit():
                 return False, "无效的选项", None
@@ -2309,14 +2545,16 @@ class InteractiveGateManager:
             item = self._asks.get(str(req_id or "").strip())
             if item is None or item.status != "pending":
                 return False, "该提问已超时或已回答", None
-            if clean_chat and item.chatid and item.chatid != clean_chat:
+            if not self._is_chat_authorized_for_ask_unlocked(item, clean_chat, responder_userid):
                 return False, "无权操作其他会话的主动提问", None
             if clean_bot and item.bot_id and item.bot_id != clean_bot:
                 return False, "无权操作其他机器人的主动提问", None
             t_now = time.time()
             if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
                 return False, "该提问已超时失效", None
-            if item.privacy_mode and not item.revealed:
+            if item.is_group and not self._is_user_authorized_for_ask_unlocked(item, responder_userid):
+                return False, "无权操作：仅提问发起人可作答", None
+            if item.privacy_mode and not self._is_ask_revealed_for_user_unlocked(item, responder_userid):
                 return False, "请先查看并展开提问内容后再作答", None
 
             valid_indices: list[int] = []
@@ -2375,11 +2613,13 @@ class InteractiveGateManager:
         cands = self._pending_asks_for_chat(chatid, bot_id=bot_id)
         return cands[0] if cands else None
 
-    def mark_ask_revealed(self, req_id: str) -> bool:
-        """Commit revealed=True ONLY after the full question text has been delivered to WeCom."""
+    def mark_ask_revealed(self, req_id: str, *, userid: str = "", target: str = "chat") -> bool:
+        """Commit revealed state ONLY after the full question text has been delivered to WeCom."""
         rid = str(req_id or "").strip()
         if not rid:
             return False
+        clean_uid = str(userid or "").strip().lower()
+        clean_target = str(target or "chat").strip().lower()
         t_now = time.time()
         with self._lock:
             item = self._asks.get(rid)
@@ -2387,21 +2627,32 @@ class InteractiveGateManager:
                 return False
             if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
                 return False
-            item.revealed = True
+            if clean_target == "dm":
+                if clean_uid:
+                    item.dm_revealed_users.add(clean_uid)
+                item.revealed = True
+            elif clean_target in ("group", "public"):
+                item.public_revealed = True
+                item.revealed = True
+                item.public_reveal_confirm_userid = ""
+                item.public_reveal_confirm_at = 0.0
+            else:
+                item.revealed = True
             return True
 
-    def reveal_ask(
+    def request_ask_public_reveal_confirm(
         self,
         req_id: str,
         *,
+        userid: str = "",
         chatid: str = "",
         bot_id: str = "",
-        commit: bool = True,
     ) -> tuple[bool, str, PendingAsk | None]:
-        """Reveal a privacy-masked pending /ask item on explicit user card click or text command."""
+        """Step 1 of 2-step group public reveal confirmation for a private ask."""
         rid = str(req_id or "").strip()
         clean_chat = str(chatid or "").strip()
         clean_bot = str(bot_id or "").strip()
+        clean_uid = str(userid or "").strip()
         t_now = time.time()
         with self._lock:
             item = self._asks.get(rid)
@@ -2413,7 +2664,137 @@ class InteractiveGateManager:
                 return False, "无权查看其他机器人的提问", None
             if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
                 return False, "该提问已超时失效", None
-            text_out = self.format_ask_reveal_text(item, commit=commit)
+            if item.is_group and not self._is_user_authorized_for_ask_unlocked(item, clean_uid):
+                return False, "⚠️ 无权查看：仅提问发起人可公开展示该私密提问。", None
+            if not clean_uid:
+                return False, "⚠️ 无法识别操作成员，无法发起群内公开确认。", None
+            cur_uid = str(item.public_reveal_confirm_userid or "").strip()
+            cur_at = float(item.public_reveal_confirm_at or 0.0)
+            if cur_at > 0.0 and (t_now - cur_at) <= float(self.PUBLIC_REVEAL_CONFIRM_TTL_SEC) and cur_uid:
+                if cur_uid.lower() != clean_uid.lower():
+                    return False, "无权操作：其他成员正在确认群内公开，请等待其完成或取消", None
+            item.public_reveal_confirm_userid = clean_uid
+            item.public_reveal_confirm_at = t_now
+            return True, "请二次确认：确认后将在当前群聊公开展示私密提问内容（120秒内有效）", item
+
+    def confirm_ask_public_reveal(
+        self,
+        req_id: str,
+        *,
+        userid: str = "",
+        chatid: str = "",
+        bot_id: str = "",
+        commit: bool = False,
+    ) -> tuple[bool, str, PendingAsk | None]:
+        """Step 2 of 2-step group public reveal confirmation (120s TTL, same user required)."""
+        rid = str(req_id or "").strip()
+        clean_chat = str(chatid or "").strip()
+        clean_bot = str(bot_id or "").strip()
+        clean_uid = str(userid or "").strip()
+        t_now = time.time()
+        with self._lock:
+            item = self._asks.get(rid)
+            if item is None or item.status != "pending":
+                return False, "该提问已超时或已结束", None
+            if clean_chat and item.chatid and item.chatid != clean_chat:
+                return False, "无权查看其他会话的提问", None
+            if clean_bot and item.bot_id and item.bot_id != clean_bot:
+                return False, "无权查看其他机器人的提问", None
+            if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
+                return False, "该提问已超时失效", None
+            if item.is_group and not self._is_user_authorized_for_ask_unlocked(item, clean_uid):
+                return False, "⚠️ 无权查看：仅提问发起人可确认公开该私密提问。", None
+            armed_at = float(item.public_reveal_confirm_at or 0.0)
+            armed_uid = str(item.public_reveal_confirm_userid or "").strip()
+            if armed_at <= 0.0 or not armed_uid:
+                return False, "请先发起「群内公开」二次确认后再确认公开", None
+            if (t_now - armed_at) > float(self.PUBLIC_REVEAL_CONFIRM_TTL_SEC):
+                item.public_reveal_confirm_at = 0.0
+                item.public_reveal_confirm_userid = ""
+                return False, "群内公开二次确认已超时（超过 120 秒），请重新发起", None
+            if (not clean_uid) or clean_uid.lower() != armed_uid.lower():
+                return False, "无权操作：仅发起群内公开确认的同一成员可完成确认", None
+            reveal_text = self.format_ask_reveal_text(item, commit=False)
+            if commit:
+                item.public_revealed = True
+                item.revealed = True
+                item.public_reveal_confirm_at = 0.0
+                item.public_reveal_confirm_userid = ""
+            return True, reveal_text, item
+
+    def cancel_ask_public_reveal_confirm(
+        self,
+        req_id: str,
+        *,
+        userid: str = "",
+        chatid: str = "",
+        bot_id: str = "",
+    ) -> tuple[bool, str, PendingAsk | None]:
+        """Cancel an armed Step-1 group public reveal confirmation."""
+        rid = str(req_id or "").strip()
+        clean_chat = str(chatid or "").strip()
+        clean_bot = str(bot_id or "").strip()
+        clean_uid = str(userid or "").strip()
+        t_now = time.time()
+        with self._lock:
+            item = self._asks.get(rid)
+            if item is None or item.status != "pending":
+                return False, "该提问已超时或已结束", None
+            if clean_chat and item.chatid and item.chatid != clean_chat:
+                return False, "无权操作其他会话的提问", None
+            if clean_bot and item.bot_id and item.bot_id != clean_bot:
+                return False, "无权操作其他机器人的提问", None
+            if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
+                return False, "该提问已超时失效", None
+            armed_at = float(item.public_reveal_confirm_at or 0.0)
+            armed_uid = str(item.public_reveal_confirm_userid or "").strip()
+            if armed_at > 0.0 and armed_uid and (t_now - armed_at) <= float(self.PUBLIC_REVEAL_CONFIRM_TTL_SEC):
+                if (not clean_uid) or clean_uid.lower() != armed_uid.lower():
+                    return False, "无权操作：仅发起群内公开确认的成员可取消", None
+            item.public_reveal_confirm_at = 0.0
+            item.public_reveal_confirm_userid = ""
+            return True, "已取消群内公开确认", item
+
+    def reveal_ask(
+        self,
+        req_id: str,
+        *,
+        chatid: str = "",
+        bot_id: str = "",
+        userid: str = "",
+        target: str = "auto",
+        commit: bool = True,
+    ) -> tuple[bool, str, PendingAsk | None]:
+        """Reveal a privacy-masked pending /ask item on explicit user card click or text command."""
+        rid = str(req_id or "").strip()
+        clean_chat = str(chatid or "").strip()
+        clean_bot = str(bot_id or "").strip()
+        clean_uid = str(userid or "").strip()
+        clean_target = str(target or "auto").strip().lower()
+        t_now = time.time()
+        with self._lock:
+            item = self._asks.get(rid)
+            if item is None or item.status != "pending":
+                return False, "该提问已超时或已结束", None
+            if clean_chat and item.chatid and item.chatid != clean_chat:
+                allow_dm_self = bool(
+                    item.is_group
+                    and clean_uid
+                    and clean_chat.lower() == clean_uid.lower()
+                    and self._is_user_authorized_for_ask_unlocked(item, clean_uid)
+                )
+                if not allow_dm_self:
+                    return False, "无权查看其他会话的提问", None
+            if clean_bot and item.bot_id and item.bot_id != clean_bot:
+                return False, "无权查看其他机器人的提问", None
+            if self._expire_ask_if_overdue_unlocked(item, t_now, pop_from_map=False):
+                return False, "该提问已超时失效", None
+            if item.is_group and clean_uid and not self._is_user_authorized_for_ask_unlocked(item, clean_uid):
+                return False, "⚠️ 无权查看：仅提问发起人可查看该私密提问。", None
+            text_out = self.format_ask_reveal_text(item, commit=False)
+            if commit:
+                eff_target = "dm" if clean_target == "dm" else ("group" if clean_target in ("public", "group") else "chat")
+                self.mark_ask_revealed(rid, userid=clean_uid, target=eff_target)
         return True, text_out, item
 
     def format_ask_reveal_text(self, item: PendingAsk, *, commit: bool = True) -> str:
@@ -2424,7 +2805,8 @@ class InteractiveGateManager:
         sid = item.conv_id[:8] if item.conv_id else ""
         ws_tag = f" · 📁{item.workspace_name}" if item.workspace_name else ""
         sid_tag = f" (#{sid})" if sid else ""
-        lines = [f"❓ **{item.title}**{ws_tag}{sid_tag} · `{item.req_id}`"]
+        collab_tag = "（群内授权成员可答）" if (item.is_group and item.allow_group_collab) else ""
+        lines = [f"❓ **{item.title}**{ws_tag}{sid_tag}{collab_tag} · `{item.req_id}`"]
         if item.context:
             lines.append(f"> {item.context}")
         lines.append(f"\n{item.question}")
@@ -2433,14 +2815,15 @@ class InteractiveGateManager:
             for idx, opt in enumerate(item.options, 1):
                 lines.append(f"{idx}. {opt}")
         rem = max(1, int(item.deadline - time.time()))
+        ex_multi = format_multi_select_example(len(item.options))
         if item.options and item.multi_select:
             if item.allow_free_text:
                 lines.append(
-                    f"\n👉 可多选，回复如 `#{item.req_id} 1,3`、自由内容或点击卡片提交（约剩 {rem} 秒，回复「取消提问」放弃）"
+                    f"\n👉 可多选，回复如 `#{item.req_id} {ex_multi}`、自由内容或点击卡片提交（约剩 {rem} 秒，回复「取消提问」放弃）"
                 )
             else:
                 lines.append(
-                    f"\n👉 可多选，回复如 `#{item.req_id} 1,3`（范围 1~{len(item.options)}）或点击卡片提交（约剩 {rem} 秒，回复「取消提问」放弃）"
+                    f"\n👉 可多选，回复如 `#{item.req_id} {ex_multi}`（范围 1~{len(item.options)}）或点击卡片提交（约剩 {rem} 秒，回复「取消提问」放弃）"
                 )
         elif item.options and item.allow_free_text:
             lines.append(f"\n👉 回复 `#{item.req_id} 序号/内容` 或直接回复作答（约剩 {rem} 秒，回复「取消提问」放弃）")
@@ -2460,6 +2843,8 @@ class InteractiveGateManager:
         explicit_target: bool = False,
         allow_system_bypass: bool | None = None,
         commit_reveal: bool = True,
+        chatid: str = "",
+        chat_type: str = "",
         out_meta: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         self._init_out_meta(out_meta)
@@ -2468,6 +2853,38 @@ class InteractiveGateManager:
         norm = raw_eff.strip("。.!！,，、 ")
         low = norm.lower()
         priv_ask = self._is_ask_private(item)
+        clean_chat = str(chatid or "").strip()
+        clean_uid = str(responder_userid or "").strip()
+        eff_is_group = (str(chat_type or "").strip().lower() == "group") or bool(item.is_group)
+        in_dm_for_group_ask = bool(
+            item.is_group
+            and clean_chat
+            and item.chatid
+            and clean_chat != item.chatid
+            and clean_uid
+            and clean_chat.lower() == clean_uid.lower()
+            and str(chat_type or "").strip().lower() != "group"
+        )
+        in_group_surface = eff_is_group and (not in_dm_for_group_ask)
+
+        # Issue 6: In group chats, never hijack unaddressed bare text as an ask answer.
+        # Allow bare reveal commands ("查看") only for private asks so they safely route to DM.
+        if in_group_surface and (not explicit_target):
+            if not (low in _ASK_REVEAL_WORDS and bool(item.privacy_mode)):
+                return False, ""
+
+        # Enforce group initiator authorization before revealing or answering any group ask.
+        if eff_is_group and not self._is_user_authorized_for_ask_unlocked(item, clean_uid):
+            self._set_out_meta(
+                out_meta,
+                is_private_gate=priv_ask,
+                reveal_req_id="",
+                gate_kind="ask",
+                gate_req_id=item.req_id,
+            )
+            if low in _ASK_REVEAL_WORDS and bool(item.privacy_mode):
+                return True, "⚠️ 无权查看：仅提问发起人可查看该私密提问。"
+            return True, "⚠️ 无权操作：该提问仅限发起人作答。"
 
         if not norm:
             if explicit_target:
@@ -2482,7 +2899,9 @@ class InteractiveGateManager:
                             gate_req_id=item.req_id,
                         )
                         return True, "ℹ️ 该提问已超时或已结束。"
-                    unrev = bool(cur.privacy_mode) and (not bool(cur.revealed))
+                    unrev = bool(cur.privacy_mode) and (not self._is_ask_revealed_for_user_unlocked(cur, clean_uid))
+                    cur_pub_rev = bool(cur.public_revealed)
+                    cur_priv = bool(cur.privacy_mode)
                 if unrev:
                     self._set_out_meta(
                         out_meta,
@@ -2496,6 +2915,22 @@ class InteractiveGateManager:
                         f"🔒 该隐私提问（`{item.req_id}`）尚未展开。\n"
                         f"👉 请先点击卡片「查看提问内容」，或回复 `查看 {item.req_id}` 展开后再作答（回复「取消提问」可放弃）。",
                     )
+                if in_group_surface and cur_priv and (not cur_pub_rev):
+                    if not clean_uid:
+                        return True, "⚠️ 无法识别你的账号，无法将私密提问发送至私聊。"
+                    reveal_txt = self.format_ask_reveal_text(item, commit=False)
+                    self._set_out_meta(
+                        out_meta,
+                        is_private_gate=priv_ask,
+                        reveal_req_id=item.req_id,
+                        gate_kind="ask",
+                        gate_req_id=item.req_id,
+                    )
+                    if isinstance(out_meta, dict):
+                        out_meta["reveal_delivery"] = "dm"
+                        out_meta["reveal_dm_userid"] = clean_uid
+                        out_meta["reveal_text"] = reveal_txt
+                    return True, "🔒 正在将提问内容发送至你的私聊..."
                 self._set_out_meta(
                     out_meta,
                     is_private_gate=priv_ask,
@@ -2524,7 +2959,35 @@ class InteractiveGateManager:
                         gate_req_id=item.req_id,
                     )
                     return True, "ℹ️ 该提问已超时或已结束。"
-                reveal_txt = self.format_ask_reveal_text(cur, commit=commit_reveal)
+                if in_group_surface and bool(cur.privacy_mode):
+                    if not clean_uid:
+                        self._set_out_meta(
+                            out_meta,
+                            is_private_gate=priv_ask,
+                            reveal_req_id="",
+                            gate_kind="ask",
+                            gate_req_id=item.req_id,
+                        )
+                        return True, "⚠️ 无法识别你的账号，无法将私密提问发送至私聊。"
+                    reveal_txt = self.format_ask_reveal_text(cur, commit=False)
+                    self._set_out_meta(
+                        out_meta,
+                        is_private_gate=priv_ask,
+                        reveal_req_id=item.req_id,
+                        gate_kind="ask",
+                        gate_req_id=item.req_id,
+                    )
+                    if isinstance(out_meta, dict):
+                        out_meta["reveal_delivery"] = "dm"
+                        out_meta["reveal_dm_userid"] = clean_uid
+                        out_meta["reveal_text"] = reveal_txt
+                    return True, "🔒 正在将提问内容发送至你的私聊..."
+                reveal_txt = self.format_ask_reveal_text(cur, commit=False)
+                if commit_reveal:
+                    if in_dm_for_group_ask:
+                        self.mark_ask_revealed(cur.req_id, userid=clean_uid, target="dm")
+                    else:
+                        cur.revealed = True
             self._set_out_meta(
                 out_meta,
                 is_private_gate=priv_ask,
@@ -2548,7 +3011,7 @@ class InteractiveGateManager:
                 if cur is None or cur.status != "pending" or self._expire_ask_if_overdue_unlocked(cur, t_now):
                     return True, "ℹ️ 该提问已超时或已结束。"
                 cur.status = "cancelled"
-                cur.responder_userid = str(responder_userid or "").strip()
+                cur.responder_userid = clean_uid
                 cur.reply_mode = "voice" if is_voice else "text"
                 cur.resolved_at = t_now
                 is_sync_handoff = cur.source_kind == "ask_question_sync"
@@ -2570,7 +3033,9 @@ class InteractiveGateManager:
                     gate_req_id=item.req_id,
                 )
                 return True, "ℹ️ 该提问已超时或已结束。"
-            unrevealed_private = bool(cur_chk.privacy_mode) and (not bool(cur_chk.revealed))
+            unrevealed_private = bool(cur_chk.privacy_mode) and (
+                not self._is_ask_revealed_for_user_unlocked(cur_chk, clean_uid)
+            )
         if unrevealed_private:
             self._set_out_meta(
                 out_meta,
@@ -2593,9 +3058,15 @@ class InteractiveGateManager:
             gate_req_id=item.req_id,
         )
 
-        if item.multi_select and item.options:
-            valid_multi = _parse_multi_option_indices(norm, len(item.options))
-            if valid_multi:
+        ex_multi = format_multi_select_example(len(item.options))
+        if item.options:
+            valid_multi, bad_multi = parse_multi_option_reply(norm, len(item.options))
+            if bad_multi:
+                return (
+                    True,
+                    f"⚠️ 选项编号超出范围（有效编号：1~{len(item.options)}），请重新选择，例如回复「{ex_multi}」。",
+                )
+            if item.multi_select and valid_multi:
                 chosen_multi = [item.options[i - 1] for i in valid_multi]
                 t_ans = time.time()
                 with self._lock:
@@ -2607,7 +3078,7 @@ class InteractiveGateManager:
                     cur.selected_index = valid_multi[0]
                     cur.answer = chosen_multi[0] if len(chosen_multi) == 1 else "；".join(chosen_multi)
                     cur.reply_mode = "voice_multi_option" if is_voice else "text_multi_option"
-                    cur.responder_userid = str(responder_userid or "").strip()
+                    cur.responder_userid = clean_uid
                     cur.resolved_at = t_ans
                     cur.event.set()
                 if priv_ask:
@@ -2620,6 +3091,7 @@ class InteractiveGateManager:
 
         matched_idx: int | None = None
         matched_opt: str = ""
+        out_of_range_single: int | None = None
         if item.options:
             m_pick = _OPTION_PICK_RE.match(norm)
             if m_pick:
@@ -2627,12 +3099,20 @@ class InteractiveGateManager:
                 if 1 <= idx <= len(item.options):
                     matched_idx = idx
                     matched_opt = item.options[idx - 1]
+                else:
+                    out_of_range_single = idx
             if matched_idx is None:
                 for idx, opt in enumerate(item.options, 1):
                     if norm.lower() == opt.strip().lower():
                         matched_idx = idx
                         matched_opt = opt
+                        out_of_range_single = None
                         break
+            if matched_idx is None and out_of_range_single is not None:
+                return (
+                    True,
+                    f"⚠️ 选项编号 {out_of_range_single} 超出范围（有效编号：1~{len(item.options)}），请重新选择。",
+                )
 
         if matched_idx is not None:
             t_ans = time.time()
@@ -2645,7 +3125,7 @@ class InteractiveGateManager:
                 cur.selected_index = matched_idx
                 cur.selected_indices = [matched_idx]
                 cur.reply_mode = "voice" if is_voice else "text_option"
-                cur.responder_userid = str(responder_userid or "").strip()
+                cur.responder_userid = clean_uid
                 cur.resolved_at = t_ans
                 cur.event.set()
             if priv_ask:
@@ -2661,7 +3141,7 @@ class InteractiveGateManager:
                     return (
                         True,
                         f"⚠️ 该隐私提问（`{item.req_id}`）仅支持从选项 1~{len(item.options)} 中多选"
-                        f"（请点击卡片提交或回复如 `1,3`，回复 `查看 {item.req_id}` 可重新查看选项，回复「取消提问」放弃）。",
+                        f"（请点击卡片提交或回复如 `{ex_multi}`，回复 `查看 {item.req_id}` 可重新查看选项，回复「取消提问」放弃）。",
                     )
                 return (
                     True,
@@ -2672,7 +3152,7 @@ class InteractiveGateManager:
             if item.multi_select:
                 return (
                     True,
-                    f"⚠️ 该提问仅支持从以下选项中多选（点击卡片提交或回复如 `1,3`，回复「取消提问」放弃）：\n{opts_hint}",
+                    f"⚠️ 该提问仅支持从以下选项中多选（点击卡片提交或回复如 `{ex_multi}`，回复「取消提问」放弃）：\n{opts_hint}",
                 )
             return (
                 True,
@@ -2689,7 +3169,7 @@ class InteractiveGateManager:
             cur.selected_index = None
             cur.selected_indices = []
             cur.reply_mode = "voice" if is_voice else "text"
-            cur.responder_userid = str(responder_userid or "").strip()
+            cur.responder_userid = clean_uid
             cur.resolved_at = t_ans
             cur.event.set()
         if priv_ask:
@@ -2712,13 +3192,11 @@ class InteractiveGateManager:
         quoted_text: str = "",
         bot_id: str = "",
         commit_reveal: bool = True,
+        chat_type: str = "",
         out_meta: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         self._init_out_meta(out_meta)
         asks = self._pending_asks_for_chat(chatid, bot_id=bot_id)
-        if not asks:
-            return False, ""
-
         raw = str(text or "").strip()
         if not raw:
             return False, ""
@@ -2731,6 +3209,12 @@ class InteractiveGateManager:
                 return False, ""
             matched_r = [it for it in asks if it.req_id.lower() == inline_req_id]
             if not matched_r:
+                dm_ask = self._find_dm_revealed_group_ask(inline_req_id, chatid, responder_userid, bot_id=bot_id)
+                if dm_ask is not None:
+                    matched_r = [dm_ask]
+            if not matched_r:
+                if not asks:
+                    return False, ""
                 self._set_out_meta(
                     out_meta,
                     is_private_gate=bool(load_config().get("privacy_mode", False)),
@@ -2745,8 +3229,28 @@ class InteractiveGateManager:
                 is_voice=is_voice,
                 explicit_target=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
+
+        if not asks:
+            target_req_dm = str(quoted_req_id or "").strip().lower()
+            if target_req_dm.startswith("ask_"):
+                dm_ask_q = self._find_dm_revealed_group_ask(target_req_dm, chatid, responder_userid, bot_id=bot_id)
+                if dm_ask_q is not None:
+                    return self._resolve_ask_item_from_text(
+                        dm_ask_q,
+                        user_raw,
+                        responder_userid=responder_userid,
+                        is_voice=is_voice,
+                        explicit_target=True,
+                        commit_reveal=commit_reveal,
+                        chatid=chatid,
+                        chat_type=chat_type,
+                        out_meta=out_meta,
+                    )
+            return False, ""
 
         # 2. Explicit inline `#conv_short_id` takes precedence over quoted targets
         inline_conv_pref = ""
@@ -2779,6 +3283,8 @@ class InteractiveGateManager:
                 explicit_target=True,
                 allow_system_bypass=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
 
@@ -2808,6 +3314,10 @@ class InteractiveGateManager:
                 return False, ""
             matched_r = [it for it in asks if it.req_id.lower() == target_req]
             if not matched_r:
+                dm_ask_q = self._find_dm_revealed_group_ask(target_req, chatid, responder_userid, bot_id=bot_id)
+                if dm_ask_q is not None:
+                    matched_r = [dm_ask_q]
+            if not matched_r:
                 self._set_out_meta(
                     out_meta,
                     is_private_gate=bool(load_config().get("privacy_mode", False)),
@@ -2822,6 +3332,8 @@ class InteractiveGateManager:
                 is_voice=is_voice,
                 explicit_target=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
 
@@ -2849,10 +3361,15 @@ class InteractiveGateManager:
                 explicit_target=True,
                 allow_system_bypass=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
 
         if len(asks) > 1:
+            is_group_chat = (str(chat_type or "").strip().lower() == "group") or all(bool(it.is_group) for it in asks)
+            if is_group_chat:
+                return False, ""
             apvs = self._pending_approvals_for_chat(chatid, bot_id=bot_id)
             self._set_out_meta(
                 out_meta,
@@ -2869,6 +3386,8 @@ class InteractiveGateManager:
             is_voice=is_voice,
             explicit_target=False,
             commit_reveal=commit_reveal,
+            chatid=chatid,
+            chat_type=chat_type,
             out_meta=out_meta,
         )
 
@@ -2989,6 +3508,20 @@ class InteractiveGateManager:
             )
         return is_active, lines
 
+    @staticmethod
+    def _format_exemption_records_brief(recs: list[dict[str, Any]], *, show_bot: bool = True) -> str:
+        """Format privacy-safe exemption summaries (`#<cid[:8]>`, bot tag, remaining minutes)."""
+        parts: list[str] = []
+        for rec in recs[:6]:
+            sid8 = str(rec.get("conv_id") or "")[:8]
+            rb = str(rec.get("bot_id") or "").strip()
+            rem_min = max(1, (int(rec.get("remaining_sec") or 0) + 59) // 60)
+            bot_tag = f"[{rb or '主机器人'}]" if show_bot else ""
+            parts.append(f"#{sid8}{bot_tag}(剩{rem_min}分)")
+        if len(recs) > 6:
+            parts.append(f"等共{len(recs)}个")
+        return "、".join(parts)
+
     def try_handle_inbound_text(
         self,
         chatid: str,
@@ -3003,6 +3536,7 @@ class InteractiveGateManager:
         rc_enabled: bool = True,
         bot_id: str = "",
         commit_reveal: bool = True,
+        chat_type: str = "",
         out_meta: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         """Unified inbound text/voice hook for WeComBotManager before AgyController dispatch."""
@@ -3010,8 +3544,15 @@ class InteractiveGateManager:
         raw = str(text or "").strip()
         # Do NOT strip `?`/`？` before matching global control commands (e.g. "恢复审批？")
         norm = raw.strip("。.!！,，、 ")
-        if norm in ("恢复审批", "取消免审", "重置免审"):
-            cleared = self.revoke_session_exempt(bot_id=bot_id)
+        cur_bot = str(bot_id or "").strip()
+
+        # 1) Revoke ALL exemptions across all bots
+        if norm in ("恢复审批 全部", "恢复全部审批", "取消全部免审", "重置全部免审", "恢复审批全部") or re.match(
+            r"^(?:恢复审批|取消免审|重置免审)\s+(?:全部|所有|all)$",
+            norm,
+            re.IGNORECASE,
+        ):
+            cleared = self.revoke_session_exempt(all_bots=True)
             cfg_now = load_config()
             try:
                 hook_st = get_global_hook_status()
@@ -3029,20 +3570,123 @@ class InteractiveGateManager:
             )
             if cleared > 0:
                 if is_active:
-                    head = f"✅ 已恢复高危操作远程审批（已清除 {cleared} 个会话的免审授权），高危操作将触发远程审批。"
+                    head = f"✅ 已清除全部机器人下共 {cleared} 个会话的免审授权，所有会话后续高危操作将触发远程审批。"
+                else:
+                    head = f"✅ 已清除全部机器人下共 {cleared} 个会话的免审授权。"
+            else:
+                if is_active:
+                    head = "ℹ️ 当前全部机器人下均没有处于免审状态的会话，所有会话高危操作将触发远程审批。"
+                else:
+                    head = "ℹ️ 当前全部机器人下均没有处于免审状态的会话。"
+            return True, "\n".join([head, *status_lines])
+
+        # 2) Revoke exemption by explicit session prefix across all bots (`恢复审批 #abc123` / `取消免审 #abc123`)
+        m_rev_pref = re.match(r"^(?:恢复审批|取消免审|重置免审)\s+[#＃]?([A-Za-z0-9_-]{4,64})$", norm)
+        if m_rev_pref:
+            pref = m_rev_pref.group(1)
+            cleared = self.revoke_session_exempt(conv_prefix=pref)
+            remaining_all = self.list_session_exemption_records()
+            cfg_now = load_config()
+            try:
+                hook_st = get_global_hook_status()
+            except Exception:
+                hook_st = {}
+            is_active, status_lines = self._format_pretool_runtime_status(
+                cfg_now,
+                hook_st,
+                rc_enabled=rc_enabled,
+            )
+            self._set_out_meta(
+                out_meta,
+                is_private_gate=bool(cfg_now.get("privacy_mode", False)),
+                gate_kind="",
+            )
+            rem_desc = self._format_exemption_records_brief(remaining_all, show_bot=True) if remaining_all else ""
+            if cleared > 0:
+                if not remaining_all:
+                    head = (
+                        f"✅ 已清除匹配 `#{pref}` 的 {cleared} 个会话免审授权，当前已无免审会话，后续高危操作将触发远程审批。"
+                        if is_active
+                        else f"✅ 已清除匹配 `#{pref}` 的 {cleared} 个会话免审授权。"
+                    )
+                else:
+                    head = (
+                        f"✅ 已清除匹配 `#{pref}` 的 {cleared} 个会话免审授权。\n"
+                        f"⚠️ 当前仍有 {len(remaining_all)} 个其他会话处于免审状态（{rem_desc}），这些会话仍可能自动放行。"
+                        f"如需全部恢复请回复「恢复审批 全部」。"
+                    )
+            else:
+                if not remaining_all:
+                    head = (
+                        f"ℹ️ 未找到匹配 `#{pref}` 的免审会话，当前没有处于免审状态的会话，高危操作将触发远程审批。"
+                        if is_active
+                        else f"ℹ️ 未找到匹配 `#{pref}` 的免审会话，当前没有处于免审状态的会话。"
+                    )
+                else:
+                    head = (
+                        f"⚠️ 未找到匹配 `#{pref}` 的免审会话，当前仍有 {len(remaining_all)} 个会话处于免审状态（{rem_desc}），"
+                        f"这些会话仍可能自动放行。\n如需撤销请回复「恢复审批 全部」或指定「恢复审批 #<会话前8位>」。"
+                    )
+            return True, "\n".join([head, *status_lines])
+
+        # 3) Revoke current bot's exemptions only — with honest reporting of any exemptions still active on other bots
+        if norm in ("恢复审批", "取消免审", "重置免审"):
+            cleared = self.revoke_session_exempt(bot_id=cur_bot)
+            remaining_other = self.list_session_exemption_records(exclude_bot_id=cur_bot)
+            cfg_now = load_config()
+            try:
+                hook_st = get_global_hook_status()
+            except Exception:
+                hook_st = {}
+            is_active, status_lines = self._format_pretool_runtime_status(
+                cfg_now,
+                hook_st,
+                rc_enabled=rc_enabled,
+            )
+            self._set_out_meta(
+                out_meta,
+                is_private_gate=bool(cfg_now.get("privacy_mode", False)),
+                gate_kind="",
+            )
+            if cleared > 0 and not remaining_other:
+                if is_active:
+                    head = f"✅ 已清除 {cleared} 个会话的免审授权，后续高危操作将触发远程审批。"
                 else:
                     head = f"✅ 已清除 {cleared} 个会话的免审授权。"
-            else:
+            elif cleared > 0 and remaining_other:
+                first_sid = str(remaining_other[0].get("conv_id") or "")[:8]
+                other_desc = self._format_exemption_records_brief(remaining_other, show_bot=True)
+                if is_active:
+                    head = (
+                        f"✅ 已清除 {cleared} 个会话的免审授权，当前机器人下后续高危操作将触发远程审批。\n"
+                        f"⚠️ 注意：其他机器人仍有 {len(remaining_other)} 个会话处于免审状态（{other_desc}），"
+                        f"这些会话仍可能自动放行。如需全部恢复请回复「恢复审批 全部」或「恢复审批 #{first_sid}」。"
+                    )
+                else:
+                    head = (
+                        f"✅ 已清除 {cleared} 个会话的免审授权。\n"
+                        f"⚠️ 注意：其他机器人仍有 {len(remaining_other)} 个会话处于免审状态（{other_desc}），"
+                        f"这些会话仍可能自动放行。如需全部恢复请回复「恢复审批 全部」或「恢复审批 #{first_sid}」。"
+                    )
+            elif cleared == 0 and not remaining_other:
                 if is_active:
                     head = "ℹ️ 当前没有处于免审状态的会话，高危操作将触发远程审批。"
                 else:
                     head = "ℹ️ 当前没有处于免审状态的会话。"
+            else:
+                # cleared == 0 and remaining_other: NEVER claim "高危操作将触发远程审批"!
+                other_desc = self._format_exemption_records_brief(remaining_other, show_bot=True)
+                head = (
+                    f"⚠️ 当前机器人下没有免审会话，但其他机器人仍有 {len(remaining_other)} 个会话处于免审状态（{other_desc}），"
+                    f"这些会话仍可能自动放行。\n如需撤销请回复「恢复审批 全部」或「恢复审批 #<会话前8位>」。"
+                )
             return True, "\n".join([head, *status_lines])
 
         if norm in ("免审状态", "审批状态"):
             apvs_scoped = self._pending_approvals_for_chat(chatid, bot_id=bot_id)
             asks_scoped = self._pending_asks_for_chat(chatid, bot_id=bot_id)
-            exempts = self.list_session_exemptions(bot_id=bot_id)
+            cur_exempt_recs = self.list_session_exemption_records(bot_id=cur_bot)
+            other_exempt_recs = self.list_session_exemption_records(exclude_bot_id=cur_bot)
             cfg_now = load_config()
             priv_now = bool(cfg_now.get("privacy_mode", False))
             try:
@@ -3065,14 +3709,17 @@ class InteractiveGateManager:
                 "🛡️ 当前远程审批与主动提问状态：",
                 f"• 待审批高危操作：{len(apvs_scoped)} 项",
                 f"• 待回答主动提问：{len(asks_scoped)} 项",
-                f"• 本会话免审数量：{len(exempts)} 个",
+                f"• 本会话免审数量：{len(cur_exempt_recs)} 个",
             ]
-            if exempts:
-                if priv_now:
-                    lines.append("• 隐私模式已隐藏免审会话编号（发「恢复审批」可全部收回）")
-                else:
-                    tags = "、".join(f"#{c[:8]}" for c in exempts[:8])
-                    lines.append(f"• 免审会话：{tags}（发「恢复审批」可全部收回）")
+            if cur_exempt_recs:
+                cur_desc = self._format_exemption_records_brief(cur_exempt_recs, show_bot=False)
+                lines.append(f"• 当前机器人免审会话：{cur_desc}（发「恢复审批」可收回当前机器人免审）")
+            if other_exempt_recs:
+                other_desc = self._format_exemption_records_brief(other_exempt_recs, show_bot=True)
+                lines.append(
+                    f"• 其他机器人免审会话（{len(other_exempt_recs)} 个）：{other_desc}"
+                    f"（发「恢复审批 全部」或「恢复审批 #<会话前8位>」可收回）"
+                )
             lines.extend(status_lines)
             return True, "\n".join(lines)
 
@@ -3140,6 +3787,10 @@ class InteractiveGateManager:
             if inline_req_id.startswith("ask_"):
                 matched_k = [it for it in asks if it.req_id.lower() == inline_req_id]
                 if not matched_k:
+                    dm_ask = self._find_dm_revealed_group_ask(inline_req_id, chatid, responder_userid, bot_id=bot_id)
+                    if dm_ask is not None:
+                        matched_k = [dm_ask]
+                if not matched_k:
                     self._set_out_meta(
                         out_meta,
                         is_private_gate=bool(load_config().get("privacy_mode", False)),
@@ -3154,6 +3805,8 @@ class InteractiveGateManager:
                     is_voice=is_voice,
                     explicit_target=True,
                     commit_reveal=commit_reveal,
+                    chatid=chatid,
+                    chat_type=chat_type,
                     out_meta=out_meta,
                 )
 
@@ -3200,6 +3853,8 @@ class InteractiveGateManager:
                 explicit_target=True,
                 allow_system_bypass=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
 
@@ -3254,6 +3909,10 @@ class InteractiveGateManager:
             if q_req_target.startswith("ask_"):
                 matched_k = [it for it in asks if it.req_id.lower() == q_req_target]
                 if not matched_k:
+                    dm_ask_q = self._find_dm_revealed_group_ask(q_req_target, chatid, responder_userid, bot_id=bot_id)
+                    if dm_ask_q is not None:
+                        matched_k = [dm_ask_q]
+                if not matched_k:
                     self._set_out_meta(
                         out_meta,
                         is_private_gate=bool(load_config().get("privacy_mode", False)),
@@ -3268,6 +3927,8 @@ class InteractiveGateManager:
                     is_voice=is_voice,
                     explicit_target=True,
                     commit_reveal=commit_reveal,
+                    chatid=chatid,
+                    chat_type=chat_type,
                     out_meta=out_meta,
                 )
 
@@ -3282,8 +3943,11 @@ class InteractiveGateManager:
                     user_raw,
                     responder_userid=responder_userid,
                     is_voice=is_voice,
-                    explicit_target=False,
+                    explicit_target=True,
+                    allow_system_bypass=True,
                     commit_reveal=commit_reveal,
+                    chatid=chatid,
+                    chat_type=chat_type,
                     out_meta=out_meta,
                 )
             return False, ""
@@ -3323,6 +3987,8 @@ class InteractiveGateManager:
                 explicit_target=True,
                 allow_system_bypass=True,
                 commit_reveal=commit_reveal,
+                chatid=chatid,
+                chat_type=chat_type,
                 out_meta=out_meta,
             )
 
@@ -3332,6 +3998,10 @@ class InteractiveGateManager:
 
         # Multiple concurrent pending requests (e.g. Approval A + Ask B, or two Approvals): NEVER guess!
         if total_pending > 1:
+            if (not apvs) and (
+                str(chat_type or "").strip().lower() == "group" or all(bool(it.is_group) for it in asks)
+            ):
+                return False, ""
             self._set_out_meta(
                 out_meta,
                 is_private_gate=bool(load_config().get("privacy_mode", False))
@@ -3358,6 +4028,8 @@ class InteractiveGateManager:
             is_voice=is_voice,
             explicit_target=False,
             commit_reveal=commit_reveal,
+            chatid=chatid,
+            chat_type=chat_type,
             out_meta=out_meta,
         )
 

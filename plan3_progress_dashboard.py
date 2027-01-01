@@ -1199,6 +1199,7 @@ class TranscriptProgressTracker:
         include_thinking_snippet: bool = True,
         project_name: str = "",
         title: str = "",
+        allow_untargeted_discovery: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._has_explicit_target: bool = bool(
@@ -1221,6 +1222,7 @@ class TranscriptProgressTracker:
             str(x).strip() for x in (exclude_conv_ids or ()) if str(x).strip()
         )
         self._allow_cli_fallback: bool = bool(allow_cli_fallback)
+        self._allow_untargeted_discovery: bool = bool(allow_untargeted_discovery)
         self._include_thinking_snippet: bool = bool(include_thinking_snippet)
         self._project_name: str = _clean_single_line(project_name)
         self._title: str = _clean_single_line(title)
@@ -1237,6 +1239,68 @@ class TranscriptProgressTracker:
     def last_thinking_text(self) -> str:
         with self._lock:
             return self._last_thinking_text
+
+    def bind_target(
+        self,
+        conv_id: str = "",
+        *,
+        transcript_path: str | Path | None = None,
+        project_name: str = "",
+        title: str = "",
+        allow_cli_fallback: bool | None = None,
+    ) -> None:
+        """Thread-safely bind/rebind this tracker to a concrete conversation or transcript path."""
+        with self._lock:
+            old_conv_id = self._conv_id
+            old_tpath = self._transcript_path
+            old_proj = self._project_name
+            old_title = self._title
+
+            raw_cid = str(conv_id or "").strip()
+            self._conv_id = _safe_conv_id(raw_cid)
+
+            has_tpath = transcript_path is not None and bool(str(transcript_path).strip())
+            if has_tpath:
+                resolved = safe_resolve_path(transcript_path)
+                self._transcript_path = resolved
+                self._has_explicit_target = True
+            else:
+                self._transcript_path = None
+                self._has_explicit_target = bool(raw_cid)
+
+            if project_name:
+                self._project_name = _clean_single_line(project_name)
+            if title:
+                self._title = _clean_single_line(title)
+            if allow_cli_fallback is not None:
+                self._allow_cli_fallback = bool(allow_cli_fallback)
+
+            target_changed = (
+                self._conv_id != old_conv_id
+                or self._transcript_path != old_tpath
+            )
+            if target_changed:
+                self._last_fingerprint = None
+                self._last_thinking_text = ""
+                self._last_progress = {}
+            elif self._project_name != old_proj or self._title != old_title:
+                self._last_fingerprint = None
+
+    def _format_elapsed_only(self, elapsed_s: int) -> str:
+        """Format an elapsed-only preparing heartbeat without reading any transcript files."""
+        dur = format_elapsed_duration(max(0, int(elapsed_s))) or "0 秒"
+        lines: list[str] = []
+        if not self._privacy_mode:
+            if self._title:
+                lines.append(f"⏳ {clamp_text(self._title, 42)}")
+            if self._project_name:
+                sid_tag = f" · #{_safe_short_id(self._conv_id)}" if self._conv_id else ""
+                lines.append(f"📁 {clamp_text(self._project_name, 28)}{sid_tag}")
+        if lines:
+            lines.append(f"已运行 {dur} · 正在准备执行...")
+        else:
+            lines.append(f"⏳ 已运行 {dur} · 正在准备执行...")
+        return truncate_utf8_bytes("\n".join(lines), MAX_THINKING_BYTES, suffix="…")
 
     def _discover_recent_transcript_unlocked(
         self,
@@ -1340,6 +1404,30 @@ class TranscriptProgressTracker:
             cur_now = float(now) if now is not None else time.time()
             elapsed_s = max(0, int(cur_now - self._started_at))
 
+            if not self._allow_untargeted_discovery and not self._conv_id and self._transcript_path is None:
+                # Strict isolation: NEVER scan filesystem or discover arbitrary transcripts until a concrete target is bound.
+                thinking_text = self._format_elapsed_only(elapsed_s)
+                elapsed_bucket = elapsed_s // _HEARTBEAT_INTERVAL_SEC
+                fingerprint = ("", 0, elapsed_bucket, ())
+                self._last_progress = {
+                    "has_activity": False,
+                    "turn_steps": 0,
+                    "latest_step": "",
+                    "recent_steps": [],
+                    "thinking_text": "",
+                    "updated_at": "",
+                    "model": "",
+                    "turn_started_at": None,
+                    "elapsed_sec": None,
+                    "checklist_items": [],
+                    "checklist_source": "none",
+                }
+                if fingerprint == self._last_fingerprint:
+                    return (False, self._last_thinking_text or thinking_text)
+                self._last_fingerprint = fingerprint
+                self._last_thinking_text = thinking_text
+                return (True, thinking_text)
+
             if self._transcript_path is None:
                 if self._conv_id:
                     found = resolve_transcript_path_for_conv(
@@ -1348,7 +1436,11 @@ class TranscriptProgressTracker:
                     )
                     if found is not None:
                         self._transcript_path = found
-                    elif self._allow_cli_fallback and discover_newer_than is not None:
+                    elif (
+                        self._allow_untargeted_discovery
+                        and self._allow_cli_fallback
+                        and discover_newer_than is not None
+                    ):
                         cli_found = self._discover_recent_transcript_unlocked(
                             discover_newer_than,
                             roots_override=[ANTIGRAVITY_CLI_BRAIN_DIR],
@@ -1356,7 +1448,11 @@ class TranscriptProgressTracker:
                         )
                         if cli_found is not None:
                             self._transcript_path = cli_found
-                elif not self._has_explicit_target and discover_newer_than is not None:
+                elif (
+                    self._allow_untargeted_discovery
+                    and not self._has_explicit_target
+                    and discover_newer_than is not None
+                ):
                     found = self._discover_recent_transcript_unlocked(
                         discover_newer_than,
                         bypass_filter_for_new_cli=self._allow_cli_fallback,
@@ -1375,7 +1471,12 @@ class TranscriptProgressTracker:
 
             # When a desktop conversation falls back to CLI continuation, its desktop transcript stays
             # stale while a brand-new CLI transcript directory appears after `started_at`.
-            if stale_prior_turn and self._allow_cli_fallback and discover_newer_than is not None:
+            if (
+                stale_prior_turn
+                and self._allow_untargeted_discovery
+                and self._allow_cli_fallback
+                and discover_newer_than is not None
+            ):
                 cli_found = self._discover_recent_transcript_unlocked(
                     discover_newer_than,
                     roots_override=[ANTIGRAVITY_CLI_BRAIN_DIR],
@@ -2070,11 +2171,13 @@ def _build_task_progress_card_compat(
     is_backgrounded: bool,
     foreground_banner: str,
     state_label: str,
+    can_stop: bool | None = None,
 ) -> dict[str, Any]:
     """Delegate to `wecom_cards.build_task_progress_card` when available, with a schema-safe fallback."""
     clean_banner = _clean_single_line(foreground_banner)
     dur = format_elapsed_duration(elapsed_sec)
     elapsed_text = f"已运行 {dur}" if dur else ""
+    eff_can_stop = True if can_stop is None else bool(can_stop)
     try:
         import wecom_cards as _wc
 
@@ -2097,6 +2200,7 @@ def _build_task_progress_card_compat(
                 "is_backgrounded": is_backgrounded,
                 "include_refresh": True,
                 "foreground_banner": clean_banner,
+                "can_stop": eff_can_stop,
             }
             try:
                 sig = inspect.signature(builder)
@@ -2139,8 +2243,8 @@ def _build_task_progress_card_compat(
     is_error = rs_up in _ERROR_RUN_STATES
     is_waiting = rs_up in ("RUN_STATE_WAITING_FOR_USER", "WAITING", "PENDING", "DESKTOP_WAITING")
     is_finished = is_completed or is_error
-    fb_icon = "✅" if is_completed else ("🔴" if is_error else ("🟠" if is_waiting else "⏳"))
-    fb_priv_label = "任务已完成" if is_completed else ("任务执行异常" if is_error else ("任务等待确认" if is_waiting else "任务进度"))
+    fb_icon = "✅" if is_completed else ("⚠️" if is_error else ("🟠" if is_waiting else "🟢"))
+    fb_priv_label = "任务已完成" if is_completed else ("任务异常" if is_error else ("任务等待确认" if is_waiting else "任务执行中"))
 
     if privacy_mode:
         card_title = f"{fb_icon} {fb_priv_label} #{short_conv_id}"
@@ -2160,7 +2264,11 @@ def _build_task_progress_card_compat(
     default_sub = (
         "任务已结束，可查看对话记录或相关文件"
         if is_finished
-        else "可查看详情、转入后台或停止当前任务"
+        else (
+            "可查看详情、转入后台或停止当前任务"
+            if eff_can_stop
+            else "桌面端任务请在电脑窗口停止，可查看详情或刷新进度"
+        )
     )
     sub_title = clean_banner or active_lbl or default_sub
 
@@ -2171,6 +2279,8 @@ def _build_task_progress_card_compat(
         hitems.append(("已运行", dur))
     if is_backgrounded:
         hitems.append(("模式", "后台运行"))
+    if (not is_finished) and (not read_only) and (not eff_can_stop):
+        hitems.append(("停止方式", "桌面端任务请在电脑窗口停止"))
 
     if is_finished:
         if read_only:
@@ -2205,8 +2315,9 @@ def _build_task_progress_card_compat(
                 "style": 2,
                 "key": encode_card_action("conv_fg" if is_backgrounded else "task_bg", short_conv_id),
             },
-            {"text": "停止任务", "style": 3, "key": encode_card_action("task_stop", short_conv_id)},
         ]
+        if eff_can_stop:
+            buttons.append({"text": "停止任务", "style": 3, "key": encode_card_action("task_stop", short_conv_id)})
         if not is_foreground:
             buttons.append({"text": "切到此对话", "style": 2, "key": encode_card_action("conv_use", short_conv_id)})
         buttons.append({"text": "刷新进度", "style": 2, "key": encode_card_action("conv_prog", short_conv_id)})
@@ -2234,6 +2345,7 @@ def build_conv_progress_text_and_card(
     is_foreground: bool = False,
     is_backgrounded: bool = False,
     checklist_mode: bool = False,
+    can_stop: bool | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build a focused live-progress report and action card for a single conversation."""
     cid = _safe_conv_id(conv_id)
@@ -2340,6 +2452,14 @@ def build_conv_progress_text_and_card(
             privacy_mode=privacy_mode,
             foreground_banner=clean_banner,
         )
+        if can_stop is None:
+            eff_can_stop = (
+                bool(meta_dict.get("can_stop"))
+                if meta_dict.get("can_stop") is not None
+                else True
+            )
+        else:
+            eff_can_stop = bool(can_stop)
         card = _build_task_progress_card_compat(
             conv_id=cid,
             short_conv_id=sid,
@@ -2354,6 +2474,7 @@ def build_conv_progress_text_and_card(
             is_backgrounded=is_backgrounded,
             foreground_banner=clean_banner,
             state_label=state_label,
+            can_stop=eff_can_stop,
         )
         return (report_md, card)
 

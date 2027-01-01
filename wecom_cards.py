@@ -414,22 +414,22 @@ def build_project_bot_activation_card(project_name: str = "") -> dict[str, Any]:
         title = f"{clamp_text(pname, max(1, MAX_TITLE_CHARS - len(suffix)))}{suffix}"
         hitems: list[tuple[str, str]] = [
             ("绑定项目", pname),
-            ("激活方式", "直接回复「1」或「状态」"),
+            ("激活方式", "直接回复「状态」或「激活」"),
             ("激活效果", "自动弹出完整快捷操作面板"),
         ]
     else:
         title = "项目专属助手待激活"
         hitems = [
-            ("激活方式", "直接回复「1」或「状态」"),
+            ("激活方式", "直接回复「状态」或「激活」"),
             ("激活效果", "自动弹出完整快捷操作面板"),
         ]
 
     return build_text_notice_card(
         title=title,
-        desc="首次使用请先发「1」或「状态」激活本机器人",
-        sub_title="首次使用请先在本窗口回复任意一个字（如「1」或「状态」）激活本专属机器人，激活后将自动弹出完整快捷操作面板",
+        desc="首次使用请先发「状态」或「激活」启用本机器人",
+        sub_title="首次使用请直接回复「状态」即可激活并打开快捷操作面板（发送「激活」同样生效）",
         emphasis_title="待激活",
-        emphasis_desc="回复任意字（如 1 或 状态）",
+        emphasis_desc="回复「状态」或「激活」",
         horizontal_items=hitems,
         task_prefix="activate",
     )
@@ -1034,6 +1034,7 @@ def build_task_progress_card(
     read_only: bool = False,
     privacy_mode: bool = False,
     include_refresh: bool = False,
+    can_stop: bool = True,
     task_id: str = "",
 ) -> dict[str, Any]:
     """Build a UX-4 live task progress card with quote_area checklist and control buttons."""
@@ -1048,20 +1049,44 @@ def build_task_progress_card(
     elif is_waiting:
         icon, priv_title, default_title = "🟠", "🟠 任务等待确认", "任务等待确认"
     elif is_error:
-        icon, priv_title, default_title = "🔴", "🔴 任务执行异常", "任务执行异常"
+        icon, priv_title, default_title = "⚠️", "⚠️ 任务异常", "任务异常"
     else:
-        icon, priv_title, default_title = "⏳", "⏳ 任务执行中", "任务执行中"
+        icon, priv_title, default_title = "🟢", "🟢 任务执行中", "任务执行中"
 
     sid = str(conv_id or "").strip()[:8].lower()
     proj = str(project_name or "").strip()
     clean_elapsed = clamp_text(str(elapsed_text or "").strip(), 16)
+    elapsed_disp = (
+        (clean_elapsed if clean_elapsed.startswith("已运行") else f"已运行 {clean_elapsed}")
+        if clean_elapsed
+        else ""
+    )
 
     if privacy_mode:
-        card_title = priv_title
+        if (not is_finished) and (not is_waiting) and elapsed_disp:
+            card_title = clamp_text(f"{priv_title} · {elapsed_disp}", MAX_TITLE_CHARS)
+        else:
+            card_title = priv_title
         card_desc = f"会话 #{sid}" if sid else "隐私保护模式"
     else:
-        clean_title = clamp_text(str(title or "").strip() or default_title, MAX_TITLE_CHARS - 2)
-        card_title = clamp_text(f"{icon} {clean_title}", MAX_TITLE_CHARS)
+        raw_title = str(title or "").strip()
+        if (not is_finished) and (not is_waiting):
+            if raw_title:
+                with_elapsed = f"{icon} {raw_title} · {elapsed_disp}" if elapsed_disp else ""
+                if with_elapsed and len(with_elapsed) <= MAX_TITLE_CHARS:
+                    card_title = with_elapsed
+                else:
+                    clean_title = clamp_text(raw_title, MAX_TITLE_CHARS - 2)
+                    card_title = clamp_text(f"{icon} {clean_title}", MAX_TITLE_CHARS)
+            else:
+                card_title = (
+                    clamp_text(f"{priv_title} · {elapsed_disp}", MAX_TITLE_CHARS)
+                    if elapsed_disp
+                    else priv_title
+                )
+        else:
+            clean_title = clamp_text(raw_title or default_title, MAX_TITLE_CHARS - 2)
+            card_title = clamp_text(f"{icon} {clean_title}", MAX_TITLE_CHARS)
         if proj and sid:
             proj_budget = max(4, MAX_DESC_CHARS - len(sid) - 6)
             card_desc = f"📁 {clamp_text(proj, proj_budget)} · #{sid}"
@@ -1112,12 +1137,12 @@ def build_task_progress_card(
             q_text = (
                 "✅ 隐私模式已隐藏步骤详情"
                 if is_completed
-                else ("🔴 隐私模式已隐藏步骤详情" if is_error else "🔵 隐私模式已隐藏步骤详情")
+                else ("⚠️ 隐私模式已隐藏步骤详情" if is_error else "🔵 隐私模式已隐藏步骤详情")
             )
         elif is_completed:
             q_text = "✅ 任务已结束"
         elif is_error:
-            q_text = "🔴 任务已异常结束"
+            q_text = "⚠️ 任务已异常结束"
         else:
             q_text = "🔵 任务推进中…"
         quote_area = {
@@ -1129,6 +1154,7 @@ def build_task_progress_card(
     clean_tok = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(target_token or ""))).strip()
     tok = clean_tok or sid or "current"
 
+    hitems: list[tuple[str, str]] | None = None
     if is_finished:
         if read_only:
             buttons: list[dict[str, Any]] = [
@@ -1178,14 +1204,24 @@ def build_task_progress_card(
                 if is_backgrounded
                 else {"text": "后台运行", "style": 2, "key": encode_card_action("task_bg", tok)}
             ),
-            {"text": "停止任务", "style": 3, "key": encode_card_action("task_stop", tok)},
         ]
-        if include_refresh and sid:
-            buttons.append({"text": "刷新进度", "style": 2, "key": encode_card_action("conv_prog", sid)})
+        if can_stop:
+            buttons.append({"text": "停止任务", "style": 3, "key": encode_card_action("task_stop", tok)})
+        else:
+            hitems = [("停止方式", "桌面端任务请在电脑窗口停止")]
+        if include_refresh or not can_stop:
+            buttons.append(
+                {
+                    "text": "刷新进度",
+                    "style": 2,
+                    "key": encode_card_action("conv_prog", sid) if sid else encode_card_action("cmd", "running"),
+                }
+            )
 
     return _build_button_card(
         title=card_title,
         desc=card_desc,
+        horizontal_items=hitems,
         quote_area=quote_area,
         buttons=buttons,
         task_id=task_id,
@@ -2110,21 +2146,73 @@ def build_file_confirm_card(
     full_path: str,
     *,
     req_id: str = "",
+    is_group: bool = False,
+    target_label: str = "",
+    project_label: str = "",
+    conv_id: str = "",
+    privacy_mode: bool = False,
+    allow_reselect: bool = False,
 ) -> dict[str, Any]:
-    """Build a confirmation card before sending an out-of-workspace or large file."""
-    clean_name = clamp_text(filename, MAX_DESC_CHARS) or "待发送文件"
+    """Build a confirmation card before sending an out-of-workspace, large, or group-visible file."""
     clean_size = clamp_text(size_text, MAX_HITEM_VALUE_CHARS) or "未知大小"
-    clean_path = clamp_text(full_path, 102)
     rid = str(req_id or "").strip()
+    yes_arg = f"yes:{rid}" if rid else "yes"
+    no_arg = f"no:{rid}" if rid else "no"
+    sid = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(conv_id or ""))).strip()[:8].lower()
+
+    if is_group:
+        clean_target = clamp_text(target_label, MAX_TITLE_CHARS - 6)
+        title = f"即将发到「{clean_target}」" if clean_target else "即将发到群聊"
+        desc = "全群可见 · 隐私已隐藏，请私聊核对" if privacy_mode else "全群可见 · 请确认后再发送"
+        clean_proj = clamp_text(project_label, 16)
+        hitems: list[tuple[str, str]] = []
+        if clean_proj or sid:
+            if privacy_mode:
+                src_val = f"#{sid}" if sid else "当前会话"
+            else:
+                src_val = f"{clean_proj} #{sid}".strip() if sid else clean_proj
+            hitems.append(("来源会话", src_val))
+        hitems.append(
+            (
+                "文件名称",
+                "隐私模式已隐藏" if privacy_mode else (clamp_text(filename, MAX_HITEM_VALUE_CHARS) or "待发送文件"),
+            )
+        )
+        hitems.append(("文件大小", clean_size))
+
+        buttons: list[dict[str, Any]] = [
+            {"text": "确认发到群", "style": 1, "key": encode_card_action("fconfirm", yes_arg)},
+        ]
+        if allow_reselect:
+            buttons.append(
+                {
+                    "text": "重新选",
+                    "style": 2,
+                    "key": encode_card_action("conv_files", sid) if sid else encode_card_action("cmd", "files"),
+                }
+            )
+        buttons.append({"text": "取消", "style": 2, "key": encode_card_action("fconfirm", no_arg)})
+        return _build_button_card(
+            title=title,
+            desc=desc,
+            horizontal_items=hitems,
+            buttons=buttons,
+            task_prefix="fconfirm",
+        )
+
+    if privacy_mode:
+        clean_name = "隐私模式已隐藏"
+        sub_title = "隐私模式已隐藏完整路径"
+    else:
+        clean_name = clamp_text(filename, MAX_DESC_CHARS) or "待发送文件"
+        clean_path = clamp_text(full_path, 102)
+        sub_title = f"完整路径：{clean_path}" if clean_path else ""
     hitems = [
         ("文件名", clean_name),
         ("大小", clean_size),
     ]
     if rid:
         hitems.append(("请求ID", rid))
-    sub_title = f"完整路径：{clean_path}" if clean_path else ""
-    yes_arg = f"yes:{rid}" if rid else "yes"
-    no_arg = f"no:{rid}" if rid else "no"
     return _build_button_card(
         title="确认回传文件",
         desc=clean_name,
@@ -2143,12 +2231,17 @@ def build_manual_retry_card(
     prompt_preview: str = "",
     *,
     req_id: str = "",
+    privacy_mode: bool = False,
 ) -> dict[str, Any]:
     """Build a fallback/retry card when desktop dispatch fails or times out."""
-    clean_reason = clamp_text(reason, MAX_DESC_CHARS) or "请选择重试或切换执行方式"
-    clean_preview = clamp_text(prompt_preview, 96)
+    if privacy_mode:
+        clean_reason = "任务派发未完成，请选择重试方式"
+        sub_title = ""
+    else:
+        clean_reason = clamp_text(reason, MAX_DESC_CHARS) or "请选择重试或切换执行方式"
+        clean_preview = clamp_text(prompt_preview, 96)
+        sub_title = f"原指令：{clean_preview}" if clean_preview else ""
     rid = str(req_id or "").strip()
-    sub_title = f"原指令：{clean_preview}" if clean_preview else ""
     hitems = [("请求ID", rid)] if rid else None
     desktop_arg = f"desktop:{rid}" if rid else "desktop"
     cli_arg = f"cli:{rid}" if rid else "cli"
@@ -2184,16 +2277,250 @@ def build_undelivered_card(
         clean_summary = clamp_text(latest_summary, 96)
         sub_title = f"最新摘要：{clean_summary}" if clean_summary else ""
     clean_tok = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(snapshot_token or ""))).strip()
+    all_arg = f"all:{clean_tok}" if clean_tok else "all"
     clear_arg = f"clear:{clean_tok}" if clean_tok else "clear"
     return _build_button_card(
         title=f"有 {n} 条未读推送",
         desc="离线期间暂存了当前会话推送记录，可一键补发",
         sub_title=sub_title,
         buttons=[
-            {"text": "补发全部", "style": 1, "key": encode_card_action("unread", "all")},
+            {"text": "补发全部", "style": 1, "key": encode_card_action("unread", all_arg)},
             {"text": "清空未读", "style": 3, "key": encode_card_action("unread", clear_arg)},
         ],
         task_prefix="unread",
+    )
+
+
+def _classify_delivery_chunk_state(raw_state: Any) -> str:
+    st = str(raw_state or "").strip().lower()
+    if st in ("confirmed", "sent", "ok", "delivered", "done", "acked"):
+        return "confirmed"
+    if st in ("unconfirmed", "sent_unconfirmed", "unknown", "uncertain", "maybe_sent"):
+        return "unconfirmed"
+    return "unsent"
+
+
+def build_task_result_delivery_card(
+    item_id: str,
+    *,
+    total_chunks: int,
+    confirmed_chunks: int = 0,
+    unsent_chunks: int = 0,
+    unconfirmed_chunks: int = 0,
+    chunk_states: list[str] | tuple[str, ...] = (),
+    chunk_indices: list[int] | tuple[int, ...] = (),
+    conv_id: str = "",
+    project_name: str = "",
+    summary: str = "",
+    privacy_mode: bool = False,
+    verify_mode: bool = False,
+    rerun_req_id: str = "",
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Build a delivery-recovery or delivery-verification card for a completed task's chunks."""
+    clean_id = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(item_id or ""))).strip() or "item"
+    clean_rerun = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(rerun_req_id or ""))).strip()
+    sid = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(conv_id or ""))).strip()[:8].lower()
+
+    norm_states = [_classify_delivery_chunk_state(s) for s in (chunk_states or ())]
+    raw_idx_list: list[int] = []
+    for raw_i in (chunk_indices or ()):
+        try:
+            raw_idx_list.append(int(raw_i))
+        except (TypeError, ValueError):
+            continue
+    zero_based = bool(raw_idx_list) and any(i == 0 for i in raw_idx_list)
+    seg_pairs: list[tuple[int, str]] = []
+    for pos, st in enumerate(norm_states):
+        if pos < len(raw_idx_list):
+            seg_no = raw_idx_list[pos] + 1 if zero_based else max(1, raw_idx_list[pos])
+        else:
+            seg_no = pos + 1
+        seg_pairs.append((seg_no, st))
+
+    try:
+        total = max(1, int(total_chunks))
+    except (TypeError, ValueError):
+        total = max(1, len(seg_pairs))
+    try:
+        confirmed = max(0, int(confirmed_chunks))
+    except (TypeError, ValueError):
+        confirmed = 0
+    try:
+        unsent = max(0, int(unsent_chunks))
+    except (TypeError, ValueError):
+        unsent = 0
+    try:
+        unconfirmed = max(0, int(unconfirmed_chunks))
+    except (TypeError, ValueError):
+        unconfirmed = 0
+
+    if seg_pairs and confirmed == 0 and unsent == 0 and unconfirmed == 0:
+        confirmed = sum(1 for _, st in seg_pairs if st == "confirmed")
+        unconfirmed = sum(1 for _, st in seg_pairs if st == "unconfirmed")
+        unsent = sum(1 for _, st in seg_pairs if st == "unsent")
+    confirmed = min(total, confirmed)
+
+    hitems: list[tuple[str, str]] = [
+        ("执行状态", "执行完成"),
+        ("送达进度", f"已确认 {confirmed}/{total} 段"),
+    ]
+    if sid:
+        hitems.append(("会话编号", f"#{sid}"))
+    if (not privacy_mode) and str(project_name or "").strip():
+        hitems.append(("所属项目", clamp_text(str(project_name).strip(), MAX_HITEM_VALUE_CHARS)))
+
+    if verify_mode:
+        title = clamp_text(f"送达核对 · 已确认 {confirmed}/{total} 段", MAX_TITLE_CHARS)
+        desc = "重发未确认段可能重复，已收到可点确认"
+        tail = "若手机已收到对应分段，请直接点「我已收到」避免重复。"
+        seg_budget = MAX_SUB_TITLE_CHARS - len(tail) - 1
+
+        if seg_pairs:
+            full_parts: list[str] = []
+            for seg_no, st in seg_pairs:
+                if st == "confirmed":
+                    full_parts.append(f"第{seg_no}段 ✅ 已确认")
+                elif st == "unconfirmed":
+                    full_parts.append(f"第{seg_no}段 ⚠️ 发送未确认（可能已送达）")
+                else:
+                    full_parts.append(f"第{seg_no}段 ❌ 未发送")
+            full_breakdown = "；".join(full_parts) + "。"
+            if len(full_breakdown) <= seg_budget:
+                seg_text = full_breakdown
+            else:
+                compact_parts: list[str] = []
+                for seg_no, st in seg_pairs:
+                    if st == "unconfirmed":
+                        compact_parts.append(f"第{seg_no}段 ⚠️ 发送未确认（可能已送达）")
+                    elif st == "unsent":
+                        compact_parts.append(f"第{seg_no}段 ❌ 未发送")
+                    elif st == "confirmed":
+                        compact_parts.append(f"第{seg_no}段 ✅ 已确认")
+                seg_text = clamp_text("；".join(compact_parts), max(8, seg_budget))
+        else:
+            count_parts: list[str] = []
+            if confirmed > 0:
+                count_parts.append(f"✅ 已确认 {confirmed} 段")
+            if unconfirmed > 0:
+                count_parts.append(f"⚠️ 发送未确认（可能已送达）{unconfirmed} 段")
+            if unsent > 0:
+                count_parts.append(f"❌ 未发送 {unsent} 段")
+            seg_text = clamp_text("；".join(count_parts) + ("。" if count_parts else ""), max(8, seg_budget))
+
+        sub_title = f"{seg_text}{tail}" if seg_text else tail
+
+        buttons: list[dict[str, Any]] = []
+        if unsent > 0:
+            buttons.append(
+                {
+                    "text": "补发未发段",
+                    "style": 1,
+                    "key": encode_card_action("unread", f"resend_unsent:{clean_id}"),
+                }
+            )
+        if unconfirmed > 0:
+            buttons.append(
+                {
+                    "text": "确认重发结果",
+                    "style": 2,
+                    "key": encode_card_action("unread", f"resend_all:{clean_id}"),
+                }
+            )
+        buttons.append(
+            {
+                "text": "我已收到",
+                "style": 1 if unsent == 0 else 2,
+                "key": encode_card_action("unread", f"ack:{clean_id}"),
+            }
+        )
+        if sid:
+            buttons.append(
+                {
+                    "text": "查看详情",
+                    "style": 2,
+                    "key": encode_card_action("conv_detail", sid),
+                }
+            )
+        return _build_button_card(
+            title=title,
+            desc=desc,
+            sub_title=sub_title,
+            horizontal_items=hitems,
+            buttons=buttons,
+            task_id=task_id,
+            task_prefix="tres",
+        )
+
+    # Normal delivery-recovery mode
+    if total > 1:
+        title = clamp_text(f"电脑已完成 · 结果确认 {confirmed}/{total} 段", MAX_TITLE_CHARS)
+    elif unconfirmed > 0:
+        title = "电脑已完成 · 发送未确认"
+    else:
+        title = "电脑已完成 · 结果未送达"
+
+    issue_parts: list[str] = []
+    for seg_no, st in seg_pairs:
+        if st == "unconfirmed":
+            issue_parts.append(f"第 {seg_no} 段未确认")
+        elif st == "unsent":
+            issue_parts.append(f"第 {seg_no} 段未发送")
+    if issue_parts:
+        if len(issue_parts) > 3:
+            desc = "，".join(issue_parts[:3]) + "等"
+        else:
+            desc = "，".join(issue_parts)
+    else:
+        desc = "结果未完全送达，无需重新执行"
+
+    if privacy_mode:
+        sub_title = ""
+    else:
+        clean_summary = clamp_text(summary, MAX_SUB_TITLE_CHARS - 5)
+        sub_title = f"结果摘要：{clean_summary}" if clean_summary else ""
+
+    buttons = []
+    if unsent > 0:
+        buttons.append(
+            {
+                "text": clamp_button_text(f"补发剩余 {unsent} 段" if total > 1 else "重发结果", MAX_BUTTON_TEXT_CHARS),
+                "style": 1,
+                "key": encode_card_action("unread", f"resend_unsent:{clean_id}"),
+            }
+        )
+    if unconfirmed > 0:
+        buttons.append(
+            {
+                "text": "核对送达",
+                "style": 2,
+                "key": encode_card_action("unread", f"verify:{clean_id}"),
+            }
+        )
+    buttons.append(
+        {
+            "text": "查看详情",
+            "style": 2,
+            "key": encode_card_action("conv_detail", sid) if sid else encode_card_action("cmd", "unread"),
+        }
+    )
+    if clean_rerun:
+        buttons.append(
+            {
+                "text": "重新执行",
+                "style": 2,
+                "key": encode_card_action("retry", f"desktop:{clean_rerun}"),
+            }
+        )
+
+    return _build_button_card(
+        title=title,
+        desc=desc,
+        sub_title=sub_title,
+        horizontal_items=hitems,
+        buttons=buttons,
+        task_id=task_id,
+        task_prefix="tres",
     )
 
 
@@ -2355,6 +2682,7 @@ def build_earlier_pages_card(
     *,
     conv_id: str = "",
     project_id: str = "",
+    page_token: str = "",
 ) -> dict[str, Any]:
     """Build a pagination card for browsing earlier conversation history."""
     try:
@@ -2364,8 +2692,14 @@ def build_earlier_pages_card(
     desc = f"还有约 {pages} 页更早记录可继续查看" if pages > 0 else "可继续查看对话记录或关联文件"
     sid = str(conv_id or "").strip()[:8].lower()
     pid = str(project_id or "").strip()
+    ptok = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(page_token or ""))).strip()
+    if sid or ptok:
+        more_arg = f"{sid}:{ptok}" if (sid and ptok) else (sid or ptok)
+        more_key = encode_card_action("conv_more", more_arg)
+    else:
+        more_key = encode_card_action("cmd", "more")
     buttons: list[dict[str, Any]] = [
-        {"text": "看更早记录", "style": 1, "key": encode_card_action("cmd", "more")},
+        {"text": "看更早记录", "style": 1, "key": more_key},
         {
             "text": "关联文件",
             "style": 2,
@@ -2396,6 +2730,7 @@ def build_conv_followup_card(
     is_foreground: bool = False,
     is_backgrounded: bool = False,
     read_only: bool = False,
+    page_token: str = "",
 ) -> dict[str, Any] | None:
     """Build a sibling/back navigation card after viewing full reply or conversation history."""
     cid = str(conv_id or "").strip()
@@ -2404,6 +2739,7 @@ def build_conv_followup_card(
     sid = cid[:8].lower()
     pid = str(project_id or "").strip()
     excl = str(exclude_action or "").strip().lower()
+    ptok = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(page_token or ""))).strip()
     try:
         pages = max(0, int(remain_pages))
     except (TypeError, ValueError):
@@ -2416,7 +2752,9 @@ def build_conv_followup_card(
     if pages > 0:
         title = "查看更早记录 / 快捷切换"
         desc = f"还有约 {pages} 页更早记录 · #{sid}"
-        buttons.append({"text": "看更早记录", "style": 1, "key": encode_card_action("cmd", "more")})
+        more_arg = f"{sid}:{ptok}" if (sid and ptok) else (sid or ptok)
+        more_key = encode_card_action("conv_more", more_arg) if more_arg else encode_card_action("cmd", "more")
+        buttons.append({"text": "看更早记录", "style": 1, "key": more_key})
         buttons.append({"text": clamp_button_text("📁相关文件"), "style": 2, "key": encode_card_action("conv_fsend", sid)})
         if pid:
             buttons.append({"text": "← 同项目", "style": 2, "key": encode_card_action("proj_id", pid)})
@@ -3557,6 +3895,8 @@ def build_compact_waiting_choice_card(
     waiting_sec: int | float = 0,
     multi_select: bool = False,
     privacy_mode: bool = False,
+    is_group: bool = False,
+    allow_group_collab: bool = False,
     task_id: str = "",
 ) -> dict[str, Any]:
     """Build a compact UX-1 waiting-choice card (`<项目> · 等你选择 · 还剩/已等 ...`)."""
@@ -3574,6 +3914,9 @@ def build_compact_waiting_choice_card(
                 workspace_name=workspace_name,
                 timeout_sec=eff_to or 300,
                 privacy_mode=True,
+                multi_select=multi_select,
+                is_group=is_group,
+                allow_group_collab=allow_group_collab,
             )
             if str(task_id or "").strip():
                 card["task_id"] = sanitize_task_id(task_id)
@@ -3617,6 +3960,50 @@ def build_compact_waiting_choice_card(
         title = clamp_text(tail.lstrip(" ·"), MAX_TITLE_CHARS)
 
     clean_ctitle = str(conv_title or "").strip()
+    clean_opts = [str(o or "").strip() for o in (options or ()) if str(o or "").strip()]
+    hitems: list[tuple[str, str]] = []
+    q_clean = clamp_text(str(question or "").strip(), 200)
+
+    # Degraded multi-select ask fallback: NEVER emit single-tap ask:{rid}:{idx} buttons!
+    if multi_select and rid:
+        ex = "1,2" if len(clean_opts) <= 2 else "1,3"
+        reply_hint = f"多选题：请回复编号组合（如 #{rid} {ex}）提交，超时转回电脑。"
+        if is_group and allow_group_collab:
+            desc = clamp_text(
+                f"群内授权成员可答 · 任务 #{sid}" if sid else "群内授权成员可答 · 多选题",
+                MAX_DESC_CHARS,
+            )
+        elif sid:
+            desc = clamp_text(f"多选 · 任务 #{sid} {clean_ctitle}".strip(), MAX_DESC_CHARS)
+        elif clean_ctitle:
+            desc = clamp_text(f"多选题 · {clean_ctitle}", MAX_DESC_CHARS)
+        else:
+            desc = clamp_text(f"多选题：请回复编号组合（如 #{rid} {ex}）", MAX_DESC_CHARS)
+
+        if q_clean:
+            q_budget = MAX_SUB_TITLE_CHARS - len(reply_hint) - 1
+            if q_budget >= 8:
+                sub_title = f"{clamp_text(q_clean, q_budget)} {reply_hint}"
+            else:
+                sub_title = clamp_text(reply_hint, MAX_SUB_TITLE_CHARS)
+        else:
+            sub_title = clamp_text(reply_hint, MAX_SUB_TITLE_CHARS)
+
+        for idx, opt in enumerate(clean_opts[:MAX_HITEMS], 1):
+            hitems.append((f"选项{idx}", opt))
+
+        cancel_key = encode_card_action("ask", f"{rid}:cancel")
+        buttons = [{"text": "转回电脑", "style": 3, "key": cancel_key}]
+        return _build_button_card(
+            title=title,
+            desc=desc,
+            sub_title=sub_title,
+            horizontal_items=hitems or None,
+            buttons=buttons,
+            task_id=task_id,
+            task_prefix="ask",
+        )
+
     if sid:
         desc = clamp_text(f"任务 #{sid} {clean_ctitle}".strip(), MAX_DESC_CHARS)
     elif clean_ctitle:
@@ -3626,8 +4013,6 @@ def build_compact_waiting_choice_card(
     else:
         desc = ""
 
-    hitems: list[tuple[str, str]] = []
-    q_clean = clamp_text(str(question or "").strip(), 200)
     hint = "也可引用这条消息回复。超时后回到电脑选择。"
     if q_clean:
         if len(q_clean) + 1 + len(hint) <= MAX_SUB_TITLE_CHARS:
@@ -3638,8 +4023,7 @@ def build_compact_waiting_choice_card(
     else:
         sub_title = hint
 
-    clean_opts = [str(o or "").strip() for o in (options or ()) if str(o or "").strip()]
-    buttons: list[dict[str, Any]] = []
+    buttons = []
     for idx, opt in enumerate(clean_opts[:5], 1):
         btn_raw = _REC_PREFIX_RE.sub("", opt).strip() or opt
         if len(btn_raw) <= MAX_BUTTON_TEXT_CHARS:
@@ -3797,11 +4181,32 @@ def build_ask_user_card(
     privacy_mode: bool = False,
     include_workspace: bool = True,
     cancel_text: str = "取消提问",
+    multi_select: bool = False,
+    is_group: bool = False,
+    allow_group_collab: bool = False,
 ) -> dict[str, Any]:
     """Build a one-shot interactive card for an Agent-initiated /ask question."""
     rid = str(req_id or "").strip()
     clean_cancel = clamp_button_text(str(cancel_text or "取消提问").strip() or "取消提问")
     if privacy_mode:
+        if is_group:
+            sub_title = (
+                "提问详情已隐藏（群内授权成员可答）。点「到私聊查看」仅发给你本人私聊；如需在群里公开请点「发到本群」并二次确认。"
+                if allow_group_collab
+                else "提问详情已隐藏。点「到私聊查看」仅发给你本人私聊；如需在群里公开请点「发到本群」并二次确认。"
+            )
+            return _build_button_card(
+                title="❓ Agent 向你提问",
+                desc="隐私保护 · 点「到私聊查看」仅本人可见",
+                sub_title=sub_title,
+                horizontal_items=[("提问ID", rid), ("超时", f"{int(timeout_sec)}秒")],
+                buttons=[
+                    {"text": "到私聊查看", "style": 1, "key": encode_card_action("ask_view_dm", rid)},
+                    {"text": "发到本群", "style": 2, "key": encode_card_action("ask_view_pub", rid)},
+                    {"text": clean_cancel, "style": 2, "key": encode_card_action("ask", f"{rid}:cancel")},
+                ],
+                task_prefix="ask",
+            )
         return _build_button_card(
             title="❓ Agent 向你提问",
             desc=f"隐私模式 · {rid} ({int(timeout_sec)}s)",
@@ -3818,14 +4223,58 @@ def build_ask_user_card(
     ws = str(workspace_name or "").strip() if include_workspace else ""
     card_title = clamp_text(title or "❓ Agent 向你提问", MAX_TITLE_CHARS)
 
-    if allow_free_text:
-        desc_tail = f"点击选项或直接回复 ({int(timeout_sec)}s)"
-    else:
-        desc_tail = f"请选择一项 ({int(timeout_sec)}s)"
-    desc = f"{clamp_text(ws, 12)} · {desc_tail}" if ws else desc_tail
+    if multi_select:
+        ex = "1,2" if len(clean_opts) <= 2 else "1,3"
+        reply_hint = (
+            f"多选题：请回复编号组合（如 #{rid} {ex}）提交"
+            if rid
+            else f"多选题：请回复编号组合（如 {ex}）提交"
+        )
+        if is_group and allow_group_collab:
+            desc_tail = f"群内授权成员可答 · 多选 ({int(timeout_sec)}s)"
+        else:
+            desc_tail = f"多选题 · 请回复编号组合 ({int(timeout_sec)}s)"
+        desc = f"{clamp_text(ws, 10)} · {desc_tail}" if ws else desc_tail
 
-    buttons: list[dict[str, Any]] = []
-    hitems: list[tuple[str, str]] = []
+        q_raw = clamp_text(question, 200)
+        if q_raw:
+            q_budget = MAX_SUB_TITLE_CHARS - len(reply_hint) - 1
+            if q_budget >= 8:
+                sub_title = f"{clamp_text(q_raw, q_budget)} {reply_hint}"
+            else:
+                sub_title = clamp_text(reply_hint, MAX_SUB_TITLE_CHARS)
+        else:
+            sub_title = clamp_text(reply_hint, MAX_SUB_TITLE_CHARS)
+
+        hitems = [(f"选项{idx}", opt) for idx, opt in enumerate(clean_opts[:MAX_HITEMS], 1)]
+        buttons = [
+            {
+                "text": clean_cancel,
+                "style": 3,
+                "key": encode_card_action("ask", f"{rid}:cancel"),
+            }
+        ]
+        return _build_button_card(
+            title=card_title,
+            desc=desc,
+            sub_title=sub_title,
+            horizontal_items=hitems,
+            buttons=buttons,
+            task_prefix="ask",
+        )
+
+    if is_group and allow_group_collab:
+        desc_tail = f"群内授权成员可答 ({int(timeout_sec)}s)"
+        desc = f"{clamp_text(ws, 10)} · {desc_tail}" if ws else f"群内授权成员可答 · 请选择 ({int(timeout_sec)}s)"
+    else:
+        if allow_free_text:
+            desc_tail = f"点击选项或直接回复 ({int(timeout_sec)}s)"
+        else:
+            desc_tail = f"请选择一项 ({int(timeout_sec)}s)"
+        desc = f"{clamp_text(ws, 12)} · {desc_tail}" if ws else desc_tail
+
+    buttons = []
+    hitems = []
     if clean_opts:
         max_opt_btns = 6 if len(clean_opts) == 6 else 5
         for idx, opt in enumerate(clean_opts[:max_opt_btns], 1):
@@ -3867,6 +4316,27 @@ def build_ask_user_card(
         horizontal_items=hitems,
         buttons=buttons,
         task_prefix="ask",
+    )
+
+
+def build_ask_public_reveal_confirm_card(
+    req_id: str,
+    *,
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Build Step-2 confirmation card before revealing a privacy-masked ask card publicly in a group."""
+    rid = _WHITESPACE_RE.sub("", _CONTROL_CHAR_RE.sub("", str(req_id or ""))).strip() or "ask"
+    return _build_button_card(
+        title="确认将提问内容发到本群？",
+        desc="确认后群内所有成员都将看到详情",
+        sub_title="若仅需自己查看，请点「取消」后改用「到私聊查看」。",
+        horizontal_items=[("提问ID", rid)],
+        buttons=[
+            {"text": "确认发到本群", "style": 3, "key": encode_card_action("ask_view_pub_confirm", rid)},
+            {"text": "取消", "style": 2, "key": encode_card_action("ask_view_pub_cancel", rid)},
+        ],
+        task_id=task_id,
+        task_prefix="askpub",
     )
 
 
@@ -3976,6 +4446,12 @@ def should_lock_card_after_action(
     if act == "fsel":
         sub = val.partition(":")[0]
         return sub in ("analyze", "clear")
+    if act == "unread":
+        return not val.startswith("verify:")
+    if act in ("ask_view_dm", "ask_view_pub", "ask_view_pub_cancel"):
+        return False
+    if act == "conv_more":
+        return True
     return act not in _REUSABLE_CARD_ACTIONS
 
 

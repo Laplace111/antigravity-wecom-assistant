@@ -36,6 +36,50 @@ from transcript_parser import (  # noqa: E402
 
 
 _VALID_PRETOOL_DECISIONS = frozenset({"allow", "deny", "ask", "force_ask"})
+ASK_QUESTION_SYNC_MAX_REASON_CHARS = 2000
+
+
+def format_ask_question_sync_reason(
+    answers_summary: list[dict[str, Any]],
+    *,
+    max_chars: int = ASK_QUESTION_SYNC_MAX_REASON_CHARS,
+) -> tuple[bool, str]:
+    """Format multi-question answers without ever truncating any answer; return (False, '') on overflow."""
+    if not isinstance(answers_summary, list) or not answers_summary:
+        return False, ""
+    cap = max(1, int(max_chars))
+    items: list[tuple[int, str, str, str]] = []
+    for qi, raw_item in enumerate(answers_summary, 1):
+        entry = raw_item if isinstance(raw_item, dict) else {}
+        q_raw = sanitize_utf8_text(str(entry.get("question") or "")).strip()
+        q_one = " ".join(q_raw.split())
+        ans = sanitize_utf8_text(str(entry.get("answer") or "")).strip()
+        is_custom = bool(entry.get("is_custom", False)) or (
+            str(entry.get("reply_mode") or "").strip().lower() in ("text", "voice")
+        )
+        custom_tag = " (自定义回复)" if is_custom else ""
+        items.append((qi, q_one, ans, custom_tag))
+
+    passes: list[str] = [
+        # Pass 1: full header + 140-char question stems
+        "用户已通过企业微信回复了以下问题，请直接采纳用户选择继续执行，不要再重复弹窗提问：\n"
+        + "\n".join(f"Q{qi}: {q[:140]}\nA{qi}{ctag}: {ans}" for qi, q, ans, ctag in items),
+        # Pass 2: short header + 60-char question stems
+        "企业微信用户回复（请直接采纳，勿重复提问）：\n"
+        + "\n".join(f"Q{qi}: {q[:60]}\nA{qi}{ctag}: {ans}" for qi, q, ans, ctag in items),
+        # Pass 3: short header + 24-char question stems
+        "企业微信用户回复（请直接采纳，勿重复提问）：\n"
+        + "\n".join(f"Q{qi}: {q[:24]}\nA{qi}{ctag}: {ans}" for qi, q, ans, ctag in items),
+        # Pass 4: compact header, no question stems, full answers
+        "企微回复：\n" + "\n".join(f"Q{qi} A{qi}{ctag}: {ans}" for qi, _q, ans, ctag in items),
+        # Pass 5: minimal A{qi}: {ans} only
+        "\n".join(f"A{qi}: {ans}" for qi, _q, ans, _ctag in items),
+    ]
+    for cand in passes:
+        clean = sanitize_utf8_text(cand)
+        if len(clean) <= cap:
+            return True, clean
+    return False, ""
 
 
 def _has_detailed_push_mode(cfg: dict[str, Any], event_or_payload: dict[str, Any]) -> bool:
@@ -193,7 +237,34 @@ def _handle_pretool_ask_question(
     if status == "ok":
         if body.get("skipped") is True and not str(body.get("decision") or "").strip():
             return {}
-        sanitized = _sanitize_pretool_output(body, max_reason_chars=2000)
+        decision_str = str(body.get("decision") or "").strip().lower()
+        if body.get("handoff_desktop") is True or decision_str == "allow":
+            return {"decision": "allow"}
+        if decision_str == "deny":
+            raw_reason = sanitize_utf8_text(str(body.get("reason") or "")).strip()
+            if len(raw_reason) > ASK_QUESTION_SYNC_MAX_REASON_CHARS:
+                answers_list = body.get("answers")
+                if isinstance(answers_list, list) and answers_list:
+                    ok_fmt, fitted = format_ask_question_sync_reason(
+                        answers_list,
+                        max_chars=ASK_QUESTION_SYNC_MAX_REASON_CHARS,
+                    )
+                    if ok_fmt and fitted:
+                        body = dict(body)
+                        body["reason"] = fitted
+                    else:
+                        append_log(
+                            f"Hook(PreToolUse:ask_question) 回复内容超过 {ASK_QUESTION_SYNC_MAX_REASON_CHARS} 字符上限"
+                            "且压缩题干后仍无法完整保留全部答案，已交回桌面端选择以避免静默截断"
+                        )
+                        return {"decision": "allow"}
+                else:
+                    append_log(
+                        f"Hook(PreToolUse:ask_question) reason 长度（{len(raw_reason)}）超过 "
+                        f"{ASK_QUESTION_SYNC_MAX_REASON_CHARS} 字符上限且缺少结构化 answers，已交回桌面端选择以避免静默截断"
+                    )
+                    return {"decision": "allow"}
+        sanitized = _sanitize_pretool_output(body, max_reason_chars=ASK_QUESTION_SYNC_MAX_REASON_CHARS)
         if sanitized:
             return sanitized
         append_log("Hook(PreToolUse:ask_question) 服务响应缺少有效 decision，已交回桌面端选择")

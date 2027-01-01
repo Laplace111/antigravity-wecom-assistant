@@ -2307,6 +2307,7 @@ def save_file_card_snapshot(
     bot_id: str = "",
     chat_id: str = "",
     kind: str = "",
+    owner_userid: str = "",
 ) -> None:
     """Persist an immutable per-card file snapshot under `last_files.json['by_card_id']` (LRU 80)."""
     tid = str(card_task_id or "").strip()
@@ -2333,6 +2334,7 @@ def save_file_card_snapshot(
     clean_bot_id = str(bot_id or "").strip()
     clean_chat_id = str(chat_id or "").strip()
     clean_kind = str(kind or "").strip()
+    clean_owner_userid = str(owner_userid or "").strip()
     now_ts = time.time()
 
     with _data_lock():
@@ -2365,6 +2367,7 @@ def save_file_card_snapshot(
             "bot_id": clean_bot_id,
             "chat_id": clean_chat_id,
             "kind": clean_kind,
+            "owner_userid": clean_owner_userid,
             "items_by_idx": normalized_items,
         }
         if len(by_card_id) > MAX_FILE_CARD_SNAPSHOTS:
@@ -2391,11 +2394,12 @@ def load_file_card_snapshot(
     bot_id: str = "",
     chat_id: str = "",
     kind: str = "",
+    sender_userid: str = "",
     max_age_sec: float = FILE_LIST_TTL_SEC,
 ) -> tuple[str, dict[str, Any] | None]:
     """Load a per-card file snapshot bound to `card_task_id`.
 
-    Returns `("ok", entry)` | `("expired", None)` | `("mismatch", None)` | `("missing", None)`.
+    Returns `("ok", entry)` | `("expired", None)` | `("mismatch", None)` | `("owner_mismatch", None)` | `("missing", None)`.
     """
     tid = str(card_task_id or "").strip()
     if not tid:
@@ -2452,6 +2456,11 @@ def load_file_card_snapshot(
             return "mismatch", None
     elif cid and entry_cid and not _conv_id_matches(cid, entry_cid):
         return "mismatch", None
+
+    sender_uid = str(sender_userid or "").strip()
+    entry_owner = str(entry.get("owner_userid") or "").strip()
+    if sender_uid and entry_owner and sender_uid.lower() != entry_owner.lower():
+        return "owner_mismatch", None
 
     try:
         saved_at = float(entry.get("saved_at") or 0.0)

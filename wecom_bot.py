@@ -25,6 +25,7 @@ import config_store
 from config_store import (
     CONFIG_PATH,
     add_history_entry,
+    add_wecom_undelivered,
     append_log,
     find_project_bot_by_id,
     get_conversation_meta,
@@ -34,8 +35,10 @@ from config_store import (
     load_bot_selection,
     load_config,
     load_conversation_registry,
+    load_scope_selection,
     load_wecom_undelivered,
     make_bot_chat_key,
+    make_focus_scope_key,
     normalize_project_bots_list,
     resolve_inbound_save_dir,
     resolve_project_bot_workspace,
@@ -94,10 +97,12 @@ import wecom_cards
 from wecom_cards import (
     build_approval_card,
     build_approval_session_confirm_card,
+    build_ask_public_reveal_confirm_card,
     build_ask_user_card,
     build_compact_waiting_choice_card,
     build_home_status_card,
     build_media_wait_timeout_card,
+    build_task_result_delivery_card,
     build_update_msg_frame,
     build_updated_card,
     build_welcome_card,
@@ -126,7 +131,7 @@ _FILE_SEND_CMD_RE = re.compile(
 )
 _FILE_UPLOAD_LOCK_BYPASS_RE = re.compile(
     r"^(?:[#＃][A-Za-z0-9_-]{4,64}\s+|[\[\【][1-9][\]\】]\s+)?"
-    r"(?:/(?:vfiles_send|send_newfile|card_file_send|fsel_send|fbr_send|fsend_apply)(?:\s|$)|(?:发文件|发送文件|传文件|发附件|发送附件|批量发文件|确认发送)(?:\s|[:：]|$))",
+    r"(?:/(?:vfiles_send|send_newfile|card_file_send|fsel_send|fbr_send|fsend_apply|fconfirm_yes)(?:\s|$)|(?:发文件|发送文件|传文件|发附件|发送附件|批量发文件|确认发送|确认发文件|确认传文件)(?:\s|[:：]|$))",
     re.IGNORECASE,
 )
 _MD_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
@@ -284,13 +289,13 @@ def _build_project_bot_activation_card_compat(project_name: str = "") -> dict[st
     clamp_fn = getattr(wecom_cards, "clamp_text", None)
     title_raw = f"{pname} 专属助手" if pname else "项目专属助手"
     title = str(clamp_fn(title_raw, 26)) if callable(clamp_fn) else title_raw[:26]
-    hitems: list[tuple[str, str]] = [("激活方式", "发「1」或「状态」")]
+    hitems: list[tuple[str, str]] = [("激活方式", "发「状态」或「激活」")]
     if pname:
         hitems.insert(0, ("绑定项目", pname))
     return _build_text_notice_card_compat(
         title=title,
-        desc="请先随便回复一个字激活专属推送",
-        sub_title="💡 企微要求新机器人须先收到你主动发的 1 条消息（如「1」或「状态」），激活后将自动送上完整快捷操作卡",
+        desc="首次使用请先发「状态」或「激活」启用专属推送",
+        sub_title="💡 企微要求新机器人须先收到你主动发的 1 条消息（推荐发「状态」或「激活」），激活后将自动送上完整快捷操作卡",
         horizontal_items=hitems,
         task_prefix="activate",
     )
@@ -575,6 +580,73 @@ def split_proactive_chunks(text: str, max_bytes: int = 3600, conv_id: str = "") 
             else:
                 stamped.append(f"【续 第 {idx + 1}/{total} 段 · {ctx_tag}】\n{ch}")
     return stamped
+
+
+def _split_chunks_for_response_url(
+    chunks: list[str],
+    *,
+    tip_suffix: str = "",
+    max_bytes: int = 3900,
+    conv_id: str = "",
+) -> tuple[str, list[str], int]:
+    """Pack leading unsent chunks cleanly into `<= max_bytes` UTF-8 bytes for `response_url`.
+
+    Never silently truncates bytes past `max_bytes`: if all chunks fit with `tip_suffix`, returns
+    `(payload, [], len(chunks))`; otherwise packs as many leading whole chunks as fit (or cleanly
+    splits the first chunk at UTF-8/line boundary so zero bytes are lost) and returns
+    `(payload_with_overflow_notice, still_unsent_chunks, carried_whole_chunk_count)`.
+    """
+    clean_chunks = [str(c).strip() for c in (chunks or ()) if str(c or "").strip()]
+    if not clean_chunks:
+        return "", [], 0
+
+    tip = str(tip_suffix or "")
+    joined_all = "\n\n".join(clean_chunks)
+    if len((joined_all + tip).encode("utf-8")) <= max_bytes:
+        return joined_all + tip, [], len(clean_chunks)
+
+    tip_bytes = len(tip.encode("utf-8"))
+    overflow_reserve = len("\n\n⚠️ 剩余 999 段已暂存，请发「未读」补发剩余分段。".encode("utf-8"))
+    body_budget = max(200, max_bytes - tip_bytes - overflow_reserve)
+
+    packed: list[str] = []
+    used_bytes = 0
+    idx = 0
+    while idx < len(clean_chunks):
+        cand = clean_chunks[idx]
+        sep_b = 2 if packed else 0
+        cand_b = len(cand.encode("utf-8"))
+        if used_bytes + sep_b + cand_b <= body_budget:
+            packed.append(cand)
+            used_bytes += sep_b + cand_b
+            idx += 1
+        else:
+            break
+
+    if packed:
+        body = "\n\n".join(packed)
+        still_unsent = list(clean_chunks[idx:])
+        carried_n = idx
+    else:
+        pieces = split_proactive_chunks(clean_chunks[0], max_bytes=body_budget, conv_id=conv_id)
+        if (not pieces) or len(pieces[0].encode("utf-8")) > body_budget:
+            pieces = split_utf8_chunks(clean_chunks[0], max_bytes=body_budget)
+        body = pieces[0] if pieces else ""
+        still_unsent = list(pieces[1:]) + list(clean_chunks[1:])
+        carried_n = 1 if (not pieces[1:]) else 0
+
+    overflow_note = (
+        f"\n\n⚠️ 剩余 {len(still_unsent)} 段已暂存，请发「未读」补发剩余分段。"
+        if still_unsent
+        else ""
+    )
+    payload = f"{body}{overflow_note}{tip}"
+    if len(payload.encode("utf-8")) > max_bytes:
+        # Shrink only the advisory tip if overflow_note digits pushed slightly past max_bytes; never clip body!
+        rem_for_tip = max_bytes - len((body + overflow_note).encode("utf-8"))
+        safe_tip = truncate_utf8_bytes(tip, max(0, rem_for_tip), suffix="") if rem_for_tip > 0 else ""
+        payload = f"{body}{overflow_note}{safe_tip}"
+    return payload, still_unsent, carried_n
 
 
 def _step_markdown_fence_state(
@@ -883,9 +955,13 @@ class WeComBotManager:
         self._file_send_locks: dict[str, asyncio.Lock] = {}
         self._file_send_locks_loop: asyncio.AbstractEventLoop | None = None
         self._dnd_write_lock = threading.Lock()
+        self._config_write_lock = self._dnd_write_lock
+        self._cfg_write_async_lock: asyncio.Lock | None = None
+        self._cfg_write_async_lock_loop: asyncio.AbstractEventLoop | None = None
         self._sent_cards: dict[str, dict[str, Any]] = {}
         self._sent_card_order: deque[str] = deque(maxlen=200)
         self._approval_orig_cards: dict[str, dict[str, Any]] = {}
+        self._ask_orig_cards: dict[str, dict[str, Any]] = {}
         self._last_sender_id: str = ""
         self._pairing_candidate: dict[str, str] = {}
         self._kicked_by_other: bool = False
@@ -959,6 +1035,201 @@ class WeComBotManager:
             return b_name.lower() == m_name.lower()
         return False
 
+    def _get_config_write_lock(self) -> threading.Lock:
+        """Shared threading lock serializing all disk config mutations (cfg card + fast DND + fast push-mode)."""
+        lock = getattr(self, "_config_write_lock", None)
+        if lock is None:
+            lock = getattr(self, "_dnd_write_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._dnd_write_lock = lock
+        self._config_write_lock = lock
+        return lock
+
+    def _get_cfg_write_async_lock(self) -> asyncio.Lock:
+        """Loop-local asyncio.Lock serializing async `cfg` writes without touching per-chat task locks."""
+        cur_loop = asyncio.get_running_loop()
+        lock = getattr(self, "_cfg_write_async_lock", None)
+        if lock is None or getattr(self, "_cfg_write_async_lock_loop", None) is not cur_loop:
+            lock = asyncio.Lock()
+            self._cfg_write_async_lock = lock
+            self._cfg_write_async_lock_loop = cur_loop
+        return lock
+
+    @staticmethod
+    def _classify_wait_choice_outcome(
+        replies: list[str] | None,
+        next_card: dict[str, Any] | None,
+        cmd_err: Any = None,
+    ) -> str:
+        """Classify waiting-choice submission result into 'confirmed' | 'uncertain' | 'failed'."""
+        if cmd_err is not None:
+            return "failed"
+        full_txt = "\n".join(str(r or "") for r in (replies or ())).strip()
+        uncertain_markers = (
+            "无法确认桌面端是否已受理",
+            "请求超时",
+            "待核对",
+            "状态未确认",
+            "未收到桌面端确认",
+        )
+        if any(tok in full_txt for tok in uncertain_markers):
+            return "uncertain"
+        fail_markers = (
+            "桌面端拒绝",
+            "桌面端已拒绝",
+            "已拒收",
+            "提交失败",
+            "连不上电脑",
+            "未在线",
+        )
+        if any(tok in full_txt for tok in fail_markers):
+            return "failed"
+        stripped_lines = [ln.lstrip() for ln in full_txt.splitlines() if ln.strip()]
+        if stripped_lines and stripped_lines[0].startswith(("❌", "⛔")):
+            return "failed"
+        if isinstance(next_card, dict) and next_card:
+            nc_tid = str(next_card.get("task_id") or "").strip().lower()
+            if nc_tid.startswith(("retry_", "agy_retry_")):
+                return "failed"
+            for btn in (next_card.get("button_list") or ()):
+                if isinstance(btn, dict):
+                    b_key = str(btn.get("key") or "").strip().lower()
+                    if b_key.startswith("retry:"):
+                        return "failed"
+        return "confirmed"
+
+    async def _finalize_wait_choice(self, task_id: str, outcome: str) -> dict[str, Any]:
+        """Notify controller of waiting-choice submission outcome if supported."""
+        fin_fn = getattr(self.controller, "finalize_waiting_choice_submission", None)
+        if not (task_id and callable(fin_fn)):
+            return {}
+        try:
+            res = await asyncio.to_thread(
+                self._call_with_optional_kwargs,
+                fin_fn,
+                task_id,
+                outcome,
+            )
+            return res if isinstance(res, dict) else {}
+        except Exception as exc:
+            self._emit_log(f"更新等待选择提交终态异常 (task_id={task_id}, outcome={outcome}): {exc}")
+            return {}
+
+    async def _deliver_dm_ask_reveal(
+        self,
+        gate_mgr: Any,
+        meta: dict[str, Any],
+        *,
+        userid: str,
+        cur_cfg: dict[str, Any],
+        cur_bot_id: str,
+    ) -> str:
+        """Deliver a group privacy-masked ask reveal strictly to the requester's DM (`chatid_override=userid`).
+
+        NEVER echoes private question text into the group chat! Returns the safe group notice reply.
+        """
+        dm_uid = str(meta.get("reveal_dm_userid") or userid or "").strip()
+        rev_text = str(meta.get("reveal_text") or "").strip()
+        rev_rid = str(meta.get("reveal_req_id") or "").strip()
+        # Prevent outer post-delivery hook from double-marking with default target="chat"
+        meta["reveal_req_id"] = ""
+
+        if not dm_uid or not rev_text:
+            return "⚠️ 无法发送到你的私聊，请先私聊机器人发送「状态」激活后再试。"
+
+        entry_obj: Any = None
+        if rev_rid and gate_mgr is not None:
+            reveal_fn = getattr(gate_mgr, "reveal_ask", None)
+            if callable(reveal_fn):
+                try:
+                    _ok_e, _txt_e, entry_obj = self._call_with_optional_kwargs(
+                        reveal_fn,
+                        rev_rid,
+                        chatid=dm_uid,
+                        bot_id=cur_bot_id,
+                        userid=dm_uid,
+                        target="dm",
+                        commit=False,
+                    )
+                except Exception:
+                    entry_obj = None
+
+        dm_res = await self._async_send_proactive_detailed(
+            rev_text,
+            chatid_override=dm_uid,
+            conv_id=(getattr(entry_obj, "conv_id", "") if entry_obj is not None else ""),
+        )
+        if not bool(dm_res.get("ok")):
+            self._emit_log(
+                f"群聊文本查看隐私提问转私聊失败 ({dm_uid}, req_id={rev_rid}): {dm_res.get('detail')}"
+            )
+            return "⚠️ 无法发送到你的私聊，请先私聊机器人发送「状态」激活后再试。"
+
+        mark_rev_fn = getattr(gate_mgr, "mark_ask_revealed", None)
+        if rev_rid and callable(mark_rev_fn):
+            try:
+                self._call_with_optional_kwargs(
+                    mark_rev_fn,
+                    rev_rid,
+                    userid=dm_uid,
+                    target="dm",
+                )
+            except Exception as exc:
+                self._emit_log(f"标记群聊私密提问已私聊查看异常: {exc}")
+
+        if (
+            entry_obj is not None
+            and getattr(entry_obj, "options", None)
+            and cur_cfg.get("wecom_bot_interactive_cards", True)
+        ):
+            rem_s = max(1, int(entry_obj.timeout_sec - max(0.0, time.time() - entry_obj.created_at)))
+            is_sync_rev = getattr(entry_obj, "source_kind", "") == "ask_question_sync"
+            rev_cancel_lbl = "转回电脑端" if is_sync_rev else "取消提问"
+            is_multi = bool(getattr(entry_obj, "multi_select", False))
+            allow_collab = bool(getattr(entry_obj, "allow_group_collab", False))
+            use_vote_rev = (
+                cur_cfg.get("wecom_bot_advanced_cards", True)
+                and len(entry_obj.options or []) >= 2
+                and (is_multi or len(entry_obj.options or []) > 5)
+            )
+            if use_vote_rev:
+                opt_card = self._call_with_optional_kwargs(
+                    build_ask_vote_card,
+                    entry_obj.req_id,
+                    entry_obj.question,
+                    entry_obj.options,
+                    title=entry_obj.title,
+                    workspace_name=entry_obj.workspace_name,
+                    timeout_sec=rem_s,
+                    allow_free_text=entry_obj.allow_free_text,
+                    multi_select=is_multi,
+                    privacy_mode=False,
+                    include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                    is_group=False,
+                    allow_group_collab=allow_collab,
+                )
+            else:
+                opt_card = self._call_with_optional_kwargs(
+                    build_ask_user_card,
+                    entry_obj.req_id,
+                    entry_obj.question,
+                    entry_obj.options,
+                    title=entry_obj.title,
+                    workspace_name=entry_obj.workspace_name,
+                    timeout_sec=rem_s,
+                    allow_free_text=entry_obj.allow_free_text,
+                    privacy_mode=False,
+                    include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                    cancel_text=rev_cancel_lbl,
+                    multi_select=is_multi,
+                    is_group=False,
+                    allow_group_collab=allow_collab,
+                )
+            await self._async_send_template_card(opt_card, chatid_override=dm_uid)
+
+        return "🔒 提问详情已发送至你的私聊，请在私聊中查看并回复。"
+
     def _resolve_progress_tracker_target(
         self,
         cur_cfg: dict[str, Any],
@@ -966,6 +1237,10 @@ class WeComBotManager:
         *,
         text: str = "",
         quoted_target_prefix: str = "",
+        chatid: str = "",
+        userid: str = "",
+        scope_key: str = "",
+        chattype: str = "",
     ) -> tuple[str, Callable[[str], bool] | None]:
         """Resolve `(active_conv_id, conv_filter_fn)` for Plan 3 live progress tracking."""
         bp = self.get_live_bound_project(cur_cfg)
@@ -1003,8 +1278,29 @@ class WeComBotManager:
                 from_quote = bool(active_cid)
 
         if not active_cid and not has_explicit_target:
-            if bp is not None:
-                bid_clean = str(cur_bot_id or "").strip()
+            bid_clean = str(cur_bot_id or "").strip()
+            clean_chat = str(chatid or "").strip()
+            clean_uid = str(userid or "").strip()
+            fsk = (
+                make_focus_scope_key(bid_clean, clean_chat, clean_uid, cfg=cur_cfg)
+                if clean_chat
+                else str(scope_key or "").strip()
+            )
+            if fsk:
+                bound_bot_obj: dict[str, Any] | None = dict(bp) if isinstance(bp, dict) else None
+                if bound_bot_obj is not None and bid_clean:
+                    bound_bot_obj.setdefault("bot_id", bid_clean)
+                try:
+                    sel = load_scope_selection(
+                        fsk,
+                        bot_id=bid_clean,
+                        bound_bot=bound_bot_obj,
+                        cfg=cur_cfg,
+                    )
+                except Exception:
+                    sel = {}
+                active_cid = str((sel or {}).get("remote_conv_id") or "").strip()
+            elif bp is not None:
                 if bid_clean:
                     try:
                         sel = load_bot_selection(bid_clean)
@@ -1601,11 +1897,24 @@ class WeComBotManager:
             return "fallback_sent"
         return "confirmed"
 
-    def _find_pending_ask_for_chat(self, chatid: str, bot_id: str = "") -> tuple[bool, str]:
-        """Return `(has_pending_ask, req_id)` for the given chat without mutating gate state."""
+    def _find_pending_ask_for_chat(
+        self,
+        chatid: str,
+        bot_id: str = "",
+        *,
+        userid: str = "",
+        chattype: str = "",
+    ) -> tuple[bool, str]:
+        """Return `(has_pending_ask, req_id)` for the given chat without mutating gate state.
+
+        In group chats, ignores pending asks belonging to other members so bare media+text from
+        another participant is neither hijacked nor blocked by someone else's pending ask.
+        """
         gm = self.gate_manager
         if gm is None:
             return False, ""
+        is_group_ctx = str(chattype or "").strip().lower() == "group"
+        clean_uid = str(userid or "").strip().lower()
         has_ask_fn = getattr(gm, "has_pending_ask", None)
         has_ask_explicit: bool | None = None
         if callable(has_ask_fn):
@@ -1630,13 +1939,23 @@ class WeComBotManager:
             try:
                 asks = pending_fn(chatid, bot_id=bot_id)
                 if isinstance(asks, (list, tuple)) and asks:
-                    req_id = str(getattr(asks[0], "req_id", "") or "").strip()
-                    return True, req_id
+                    matched_asks = []
+                    for item in asks:
+                        item_is_group = bool(getattr(item, "is_group", False)) or is_group_ctx
+                        if item_is_group:
+                            owner = str(getattr(item, "initiator_userid", "") or "").strip().lower()
+                            if owner and ((not clean_uid) or owner != clean_uid):
+                                continue
+                        matched_asks.append(item)
+                    if matched_asks:
+                        req_id = str(getattr(matched_asks[0], "req_id", "") or "").strip()
+                        return True, req_id
+                    return False, ""
                 if isinstance(asks, (list, tuple)):
-                    return (True, "") if has_ask_explicit is True else (False, "")
+                    return (True, "") if (has_ask_explicit is True and not is_group_ctx) else (False, "")
             except Exception:
                 pass
-        return (True, "") if has_ask_explicit is True else (False, "")
+        return (True, "") if (has_ask_explicit is True and not is_group_ctx) else (False, "")
 
     def _prune_unawaited_ack_skips(self, now_mono: float | None = None) -> None:
         skips = getattr(self, "_unawaited_ack_skips", None)
@@ -3896,7 +4215,7 @@ class WeComBotManager:
                     self._mark_pending_post_activation_welcome(userid)
                     welcome_txt = (
                         f"👋 「{bp_name}」专属助手已连接！\n"
-                        "💡 请先随便回复一个字（如「1」或「状态」）激活本专属机器人，激活后将自动为你送上完整快捷操作卡，并解锁按钮与任务推送。\n"
+                        "💡 请先回复「状态」（或「激活」）启用本专属机器人，激活后将自动为你送上完整快捷操作卡，并解锁按钮与任务推送。\n"
                         f"在这里直接打字、发语音或传图片/文件，默认均锁定在 📁{bp_name} 内执行（不串台）。"
                     )
                     welcome_card = (
@@ -4027,6 +4346,7 @@ class WeComBotManager:
             return
 
         if ev_type == "template_card_event":
+            cb_started_mono = time.monotonic()
             card_ev = extract_template_card_event(body)
             if not card_ev:
                 self._emit_log("收到无法解析的 template_card_event 回调")
@@ -4477,7 +4797,13 @@ class WeComBotManager:
                     _record_apv_history(apv_entry, apv_label or "已处理")
                 return
 
-            if act_low == "ask_view" and gate_mgr is not None:
+            if (
+                act_low in ("ask_view", "ask_view_dm", "ask_view_pub", "ask_view_pub_confirm", "ask_view_pub_cancel")
+                and gate_mgr is not None
+            ):
+                is_group_ev = str(chattype or "").strip().lower() == "group"
+                group_userids = [userid] if (is_group_ev and userid) else None
+
                 if not rc_enabled:
                     if (not ws.closed) and req_id and task_id:
                         orig_card = self._get_remembered_card(task_id)
@@ -4491,7 +4817,7 @@ class WeComBotManager:
                         try:
                             await self._send_frame(
                                 ws,
-                                build_update_msg_frame(req_id, locked_card),
+                                build_update_msg_frame(req_id, locked_card, userids=group_userids),
                                 wait_ack=False,
                                 timeout=4.0,
                             )
@@ -4500,15 +4826,349 @@ class WeComBotManager:
                     self._emit_log(f"远控已暂停，已拦截隐私提问展开点击 ({userid} -> {chatid}, key={event_key})")
                     return
 
+                def _build_revealed_opt_card(entry_obj: Any, *, is_group_card: bool) -> dict[str, Any]:
+                    rem_s = max(1, int(entry_obj.timeout_sec - max(0.0, time.time() - entry_obj.created_at)))
+                    is_sync_rev = getattr(entry_obj, "source_kind", "") == "ask_question_sync"
+                    rev_cancel_lbl = "转回电脑端" if is_sync_rev else "取消提问"
+                    is_multi = bool(getattr(entry_obj, "multi_select", False))
+                    allow_collab = bool(getattr(entry_obj, "allow_group_collab", False))
+                    use_vote_rev = (
+                        cur_cfg.get("wecom_bot_advanced_cards", True)
+                        and len(entry_obj.options or []) >= 2
+                        and (is_multi or len(entry_obj.options or []) > 5)
+                    )
+                    if use_vote_rev:
+                        return self._call_with_optional_kwargs(
+                            build_ask_vote_card,
+                            entry_obj.req_id,
+                            entry_obj.question,
+                            entry_obj.options,
+                            title=entry_obj.title,
+                            workspace_name=entry_obj.workspace_name,
+                            timeout_sec=rem_s,
+                            allow_free_text=entry_obj.allow_free_text,
+                            multi_select=is_multi,
+                            privacy_mode=False,
+                            include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                            is_group=is_group_card,
+                            allow_group_collab=allow_collab,
+                        )
+                    return self._call_with_optional_kwargs(
+                        build_ask_user_card,
+                        entry_obj.req_id,
+                        entry_obj.question,
+                        entry_obj.options,
+                        title=entry_obj.title,
+                        workspace_name=entry_obj.workspace_name,
+                        timeout_sec=rem_s,
+                        allow_free_text=entry_obj.allow_free_text,
+                        privacy_mode=False,
+                        include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                        cancel_text=rev_cancel_lbl,
+                        multi_select=is_multi,
+                        is_group=is_group_card,
+                        allow_group_collab=allow_collab,
+                    )
+
+                ask_orig_map = getattr(self, "_ask_orig_cards", None)
+                if not isinstance(ask_orig_map, dict):
+                    ask_orig_map = {}
+                    self._ask_orig_cards = ask_orig_map
+
                 ask_req_id = arg.strip()
                 reveal_fn = getattr(self.gate_manager, "reveal_ask", None)
                 mark_rev_fn = getattr(self.gate_manager, "mark_ask_revealed", None)
-                if callable(reveal_fn):
-                    try:
-                        ok_rev, rev_text, rev_entry = reveal_fn(
+
+                # Step 1 of 2-step public group reveal confirmation
+                if act_low == "ask_view_pub":
+                    req_pub_fn = getattr(self.gate_manager, "request_ask_public_reveal_confirm", None)
+                    if callable(req_pub_fn):
+                        ok_pub, pub_msg, _pub_entry = self._call_with_optional_kwargs(
+                            req_pub_fn,
+                            ask_req_id,
+                            userid=userid,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                        )
+                    else:
+                        ok_pub, pub_msg = False, "暂不支持群内公开确认"
+
+                    if ok_pub:
+                        orig_card = self._get_remembered_card(task_id)
+                        if task_id and isinstance(orig_card, dict) and orig_card and task_id not in ask_orig_map:
+                            ask_orig_map[task_id] = dict(orig_card)
+                            if len(ask_orig_map) > 100:
+                                ask_orig_map.pop(next(iter(ask_orig_map)), None)
+                        confirm_card = build_ask_public_reveal_confirm_card(ask_req_id, task_id=task_id)
+                        if (not ws.closed) and req_id and task_id:
+                            try:
+                                await self._send_frame(
+                                    ws,
+                                    build_update_msg_frame(req_id, confirm_card, userids=group_userids),
+                                    wait_ack=False,
+                                    timeout=4.0,
+                                )
+                            except Exception as exc:
+                                self._emit_log(f"更新群内公开二次确认卡片失败: {exc}")
+                    elif (not ws.closed) and req_id and task_id:
+                        orig_card = self._get_remembered_card(task_id)
+                        is_unauth_pub = "无权" in str(pub_msg or "")
+                        upd_card = build_updated_card(
+                            task_id,
+                            original_card=orig_card,
+                            replace_text=pub_msg or "提问已失效",
+                            sub_title_override=(pub_msg or "无权操作") if is_unauth_pub else "",
+                            lock_buttons=not is_unauth_pub,
+                            clicked_key=event_key,
+                        )
+                        try:
+                            await self._send_frame(
+                                ws,
+                                build_update_msg_frame(req_id, upd_card, userids=group_userids),
+                                wait_ack=False,
+                                timeout=4.0,
+                            )
+                        except Exception as exc:
+                            self._emit_log(f"更新群内公开拒绝卡片失败: {exc}")
+                    self._emit_log(
+                        f"收到隐私提问群内公开二次确认请求 ({userid} -> {chatid}, req_id={ask_req_id}, ok={ok_pub})"
+                    )
+                    return
+
+                # Cancel Step-1 public group reveal confirmation
+                if act_low == "ask_view_pub_cancel":
+                    cancel_pub_fn = getattr(self.gate_manager, "cancel_ask_public_reveal_confirm", None)
+                    if callable(cancel_pub_fn):
+                        ok_can, can_msg, can_entry = self._call_with_optional_kwargs(
+                            cancel_pub_fn,
+                            ask_req_id,
+                            userid=userid,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                        )
+                    else:
+                        ok_can, can_msg, can_entry = True, "已取消公开", None
+                    if (not ws.closed) and req_id and task_id:
+                        if ok_can:
+                            saved_orig = ask_orig_map.pop(task_id, None)
+                            orig_card = saved_orig or self._get_remembered_card(task_id)
+                            if (not isinstance(orig_card, dict) or not orig_card) and can_entry is not None:
+                                rem_c = max(
+                                    1,
+                                    int(can_entry.timeout_sec - max(0.0, time.time() - can_entry.created_at)),
+                                )
+                                orig_card = self._call_with_optional_kwargs(
+                                    build_ask_user_card,
+                                    can_entry.req_id,
+                                    can_entry.question,
+                                    can_entry.options,
+                                    title=can_entry.title,
+                                    workspace_name=can_entry.workspace_name,
+                                    timeout_sec=rem_c,
+                                    allow_free_text=can_entry.allow_free_text,
+                                    privacy_mode=True,
+                                    include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                                    multi_select=bool(getattr(can_entry, "multi_select", False)),
+                                    is_group=is_group_ev,
+                                    allow_group_collab=bool(getattr(can_entry, "allow_group_collab", False)),
+                                )
+                            restored_card = build_updated_card(
+                                task_id,
+                                original_card=orig_card,
+                                replace_text="已取消公开",
+                                sub_title_override="已取消公开 · 点「到私聊查看」仅发给你本人",
+                                lock_buttons=False,
+                                clicked_key=event_key,
+                            )
+                        else:
+                            orig_card = self._get_remembered_card(task_id)
+                            restored_card = build_updated_card(
+                                task_id,
+                                original_card=orig_card,
+                                replace_text=can_msg or "操作已失效",
+                                sub_title_override=can_msg or "操作已失效",
+                                lock_buttons="无权" not in str(can_msg or ""),
+                                clicked_key=event_key,
+                            )
+                        try:
+                            await self._send_frame(
+                                ws,
+                                build_update_msg_frame(req_id, restored_card, userids=group_userids),
+                                wait_ack=False,
+                                timeout=4.0,
+                            )
+                        except Exception as exc:
+                            self._emit_log(f"取消群内公开并恢复提问卡片失败: {exc}")
+                    self._emit_log(
+                        f"收到取消隐私提问群内公开 ({userid} -> {chatid}, req_id={ask_req_id}, ok={ok_can})"
+                    )
+                    return
+
+                # Step 2: Confirmed public group reveal -> send to group chatid + mark_ask_revealed(target="group")
+                if act_low == "ask_view_pub_confirm":
+                    conf_pub_fn = getattr(self.gate_manager, "confirm_ask_public_reveal", None)
+                    if callable(conf_pub_fn):
+                        ok_cf, cf_text, cf_entry = self._call_with_optional_kwargs(
+                            conf_pub_fn,
+                            ask_req_id,
+                            userid=userid,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            commit=False,
+                        )
+                    else:
+                        ok_cf, cf_text, cf_entry = False, "暂不支持确认群内公开", None
+                    cf_delivered = False
+                    if ok_cf and cf_text:
+                        cf_res = await self._async_send_proactive_detailed(
+                            cf_text,
+                            chatid_override=chatid,
+                            conv_id=(cf_entry.conv_id if cf_entry else ""),
+                        )
+                        cf_delivered = bool(cf_res.get("ok"))
+                        if (not cf_delivered) and int(cf_res.get("errcode") or 0) == WECOM_ERR_PROACTIVE_LIMIT:
+                            if response_url:
+                                r_ok, r_det = await self._async_send_via_response_url(
+                                    response_url,
+                                    text=f"{cf_text}\n\n> 💡 企微限制(846607)：请先发一句「状态」激活本机器人推送权限。",
+                                )
+                                cf_delivered = r_ok
+                                if not r_ok:
+                                    self._emit_log(f"群内公开展开 response_url 回退失败: {r_det}")
+                        if cf_delivered and callable(mark_rev_fn):
+                            self._call_with_optional_kwargs(
+                                mark_rev_fn,
+                                ask_req_id,
+                                userid=userid,
+                                target="group",
+                            )
+                        if cf_delivered and cf_entry is not None and cf_entry.options and cur_cfg.get("wecom_bot_interactive_cards", True):
+                            opt_card = _build_revealed_opt_card(cf_entry, is_group_card=True)
+                            await self._async_send_template_card(opt_card, chatid_override=chatid)
+                    if (not ws.closed) and req_id and task_id:
+                        saved_orig = ask_orig_map.pop(task_id, None) if (ok_cf and cf_delivered) else None
+                        orig_card = saved_orig or self._get_remembered_card(task_id)
+                        if ok_cf and cf_delivered:
+                            cf_lbl = "已公开发送到本群"
+                            cf_lock = True
+                            cf_uids = None
+                        elif ok_cf:
+                            cf_lbl = "公开发送失败，请重试"
+                            cf_lock = False
+                            cf_uids = group_userids
+                        else:
+                            cf_lbl = cf_text or "确认已失效"
+                            cf_lock = "无权" not in str(cf_text or "")
+                            cf_uids = group_userids
+                        upd_card = build_updated_card(
+                            task_id,
+                            original_card=orig_card,
+                            replace_text=cf_lbl,
+                            sub_title_override=cf_lbl if not cf_lock else "",
+                            lock_buttons=cf_lock,
+                            clicked_key=event_key,
+                        )
+                        try:
+                            await self._send_frame(
+                                ws,
+                                build_update_msg_frame(req_id, upd_card, userids=cf_uids),
+                                wait_ack=False,
+                                timeout=4.0,
+                            )
+                        except Exception as exc:
+                            self._emit_log(f"更新群内公开确认卡片失败: {exc}")
+                    self._emit_log(
+                        f"收到隐私提问确认公开发送到群 ({userid} -> {chatid}, req_id={ask_req_id}, ok={ok_cf}, delivered={cf_delivered})"
+                    )
+                    return
+
+                # `ask_view` / `ask_view_dm`:
+                # In group chats (or explicit `ask_view_dm`), STRICTLY deliver to clicker's DM (`chatid_override=userid`),
+                # NEVER to group `chatid` and NEVER fallback to group `response_url`!
+                if is_group_ev or act_low == "ask_view_dm":
+                    if callable(reveal_fn):
+                        ok_rev, rev_text, rev_entry = self._call_with_optional_kwargs(
+                            reveal_fn,
                             ask_req_id,
                             chatid=chatid,
                             bot_id=cur_bot_id,
+                            userid=userid,
+                            target="dm",
+                            commit=False,
+                        )
+                    else:
+                        ok_rev, rev_text, rev_entry = (False, "暂不支持展开提问", None)
+                    rev_ok = False
+                    dm_target = str(userid or "").strip()
+                    if ok_rev and rev_text and dm_target:
+                        rev_res = await self._async_send_proactive_detailed(
+                            rev_text,
+                            chatid_override=dm_target,
+                            conv_id=(rev_entry.conv_id if rev_entry else ""),
+                        )
+                        rev_ok = bool(rev_res.get("ok"))
+                        if rev_ok:
+                            if callable(mark_rev_fn):
+                                self._call_with_optional_kwargs(
+                                    mark_rev_fn,
+                                    ask_req_id,
+                                    userid=dm_target,
+                                    target="dm",
+                                )
+                            if rev_entry is not None and rev_entry.options and cur_cfg.get("wecom_bot_interactive_cards", True):
+                                opt_card = _build_revealed_opt_card(rev_entry, is_group_card=False)
+                                await self._async_send_template_card(opt_card, chatid_override=dm_target)
+                        else:
+                            self._emit_log(
+                                f"群聊私密提问发送至私聊失败 ({dm_target}, req_id={ask_req_id}): {rev_res.get('detail')}"
+                            )
+                    if (not ws.closed) and req_id and task_id:
+                        orig_card = self._get_remembered_card(task_id)
+                        if ok_rev and rev_ok:
+                            card_lbl = "已发到你的私聊"
+                            sub_ovr = "已发到你的私聊 · 请在私聊查看并回复"
+                            lock_now = False
+                        elif ok_rev:
+                            card_lbl = "请先私聊机器人发「状态」激活"
+                            sub_ovr = "无法发到你的私聊：请先私聊机器人发「状态」激活后再试"
+                            lock_now = False
+                        else:
+                            card_lbl = rev_text or "提问已失效"
+                            is_unauth_dm = "无权" in str(rev_text or "")
+                            sub_ovr = card_lbl if is_unauth_dm else ""
+                            lock_now = not is_unauth_dm
+                        upd_card = build_updated_card(
+                            task_id,
+                            original_card=orig_card,
+                            replace_text=card_lbl,
+                            sub_title_override=sub_ovr,
+                            lock_buttons=lock_now,
+                            clicked_key=event_key,
+                        )
+                        try:
+                            await self._send_frame(
+                                ws,
+                                build_update_msg_frame(req_id, upd_card, userids=group_userids),
+                                wait_ack=False,
+                                timeout=4.0,
+                            )
+                        except Exception as exc:
+                            self._emit_log(f"更新群聊私密提问卡片失败: {exc}")
+                    self._emit_log(
+                        f"收到群聊隐私提问私聊查看点击 ({userid} -> {chatid}, req_id={ask_req_id}, ok={ok_rev}, dm_delivered={rev_ok})"
+                    )
+                    return
+
+                # Single-chat (DM) `ask_view` reveal flow
+                if callable(reveal_fn):
+                    try:
+                        ok_rev, rev_text, rev_entry = self._call_with_optional_kwargs(
+                            reveal_fn,
+                            ask_req_id,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            userid=userid,
+                            target="dm",
                             commit=not callable(mark_rev_fn),
                         )
                     except TypeError:
@@ -4536,42 +5196,14 @@ class WeComBotManager:
                             self._emit_log(f"隐私提问展开消息发送失败: {rev_res.get('detail')}")
                             self._notify_activation_needed(chatid, cur_bot_id)
                     if rev_ok and callable(mark_rev_fn):
-                        mark_rev_fn(ask_req_id)
-                    if rev_ok and rev_entry is not None and rev_entry.options and cur_cfg.get("wecom_bot_interactive_cards", True):
-                        rem_s = max(1, int(rev_entry.timeout_sec - max(0.0, time.time() - rev_entry.created_at)))
-                        is_sync_rev = getattr(rev_entry, "source_kind", "") == "ask_question_sync"
-                        rev_cancel_lbl = "转回电脑端" if is_sync_rev else "取消提问"
-                        use_vote_rev = (
-                            cur_cfg.get("wecom_bot_advanced_cards", True)
-                            and len(rev_entry.options) >= 2
-                            and (getattr(rev_entry, "multi_select", False) or len(rev_entry.options) > 5)
+                        self._call_with_optional_kwargs(
+                            mark_rev_fn,
+                            ask_req_id,
+                            userid=userid,
+                            target="dm",
                         )
-                        if use_vote_rev:
-                            opt_card = build_ask_vote_card(
-                                rev_entry.req_id,
-                                rev_entry.question,
-                                rev_entry.options,
-                                title=rev_entry.title,
-                                workspace_name=rev_entry.workspace_name,
-                                timeout_sec=rem_s,
-                                allow_free_text=rev_entry.allow_free_text,
-                                multi_select=bool(getattr(rev_entry, "multi_select", False)),
-                                privacy_mode=False,
-                                include_workspace=bool(cur_cfg.get("include_workspace", True)),
-                            )
-                        else:
-                            opt_card = build_ask_user_card(
-                                rev_entry.req_id,
-                                rev_entry.question,
-                                rev_entry.options,
-                                title=rev_entry.title,
-                                workspace_name=rev_entry.workspace_name,
-                                timeout_sec=rem_s,
-                                allow_free_text=rev_entry.allow_free_text,
-                                privacy_mode=False,
-                                include_workspace=bool(cur_cfg.get("include_workspace", True)),
-                                cancel_text=rev_cancel_lbl,
-                            )
+                    if rev_ok and rev_entry is not None and rev_entry.options and cur_cfg.get("wecom_bot_interactive_cards", True):
+                        opt_card = _build_revealed_opt_card(rev_entry, is_group_card=False)
                         await self._async_send_template_card(opt_card, chatid_override=chatid)
                 if (not ws.closed) and req_id and task_id:
                     orig_card = self._get_remembered_card(task_id)
@@ -4800,8 +5432,14 @@ class WeComBotManager:
                         )
                         is_sync_ask = getattr(item_ask, "source_kind", "") == "ask_question_sync"
                         ask_cancel_lbl = "转回电脑端" if is_sync_ask else "取消提问"
+                        is_group_pend = str(chattype or "").strip().lower() == "group" or bool(
+                            getattr(item_ask, "is_group", False)
+                        )
+                        is_multi_pend = bool(getattr(item_ask, "multi_select", False))
+                        allow_collab_pend = bool(getattr(item_ask, "allow_group_collab", False))
                         if priv_ask:
-                            fresh_ask_card = build_ask_user_card(
+                            fresh_ask_card = self._call_with_optional_kwargs(
+                                build_ask_user_card,
                                 item_ask.req_id,
                                 item_ask.question,
                                 item_ask.options,
@@ -4812,13 +5450,17 @@ class WeComBotManager:
                                 privacy_mode=True,
                                 include_workspace=bool(cur_cfg.get("include_workspace", True)),
                                 cancel_text=ask_cancel_lbl,
+                                multi_select=is_multi_pend,
+                                is_group=is_group_pend,
+                                allow_group_collab=allow_collab_pend,
                             )
                         elif (
                             cur_cfg.get("wecom_bot_advanced_cards", True)
                             and len(item_ask.options or []) >= 2
-                            and (getattr(item_ask, "multi_select", False) or len(item_ask.options or []) > 5)
+                            and (is_multi_pend or len(item_ask.options or []) > 5)
                         ):
-                            fresh_ask_card = build_ask_vote_card(
+                            fresh_ask_card = self._call_with_optional_kwargs(
+                                build_ask_vote_card,
                                 item_ask.req_id,
                                 item_ask.question,
                                 item_ask.options,
@@ -4826,12 +5468,15 @@ class WeComBotManager:
                                 workspace_name=item_ask.workspace_name,
                                 timeout_sec=rem_s,
                                 allow_free_text=item_ask.allow_free_text,
-                                multi_select=bool(getattr(item_ask, "multi_select", False)),
+                                multi_select=is_multi_pend,
                                 privacy_mode=False,
                                 include_workspace=bool(cur_cfg.get("include_workspace", True)),
+                                is_group=is_group_pend,
+                                allow_group_collab=allow_collab_pend,
                             )
-                        elif item_ask.options:
-                            fresh_ask_card = build_compact_waiting_choice_card(
+                        elif item_ask.options and (not is_multi_pend):
+                            fresh_ask_card = self._call_with_optional_kwargs(
+                                build_compact_waiting_choice_card,
                                 workspace_name=item_ask.workspace_name if cur_cfg.get("include_workspace", True) else "",
                                 conv_id=item_ask.conv_id,
                                 conv_title=item_ask.title,
@@ -4839,11 +5484,14 @@ class WeComBotManager:
                                 options=item_ask.options,
                                 req_id=item_ask.req_id,
                                 remaining_sec=rem_s,
-                                multi_select=bool(getattr(item_ask, "multi_select", False)),
+                                multi_select=False,
                                 privacy_mode=False,
+                                is_group=is_group_pend,
+                                allow_group_collab=allow_collab_pend,
                             )
                         else:
-                            fresh_ask_card = build_ask_user_card(
+                            fresh_ask_card = self._call_with_optional_kwargs(
+                                build_ask_user_card,
                                 item_ask.req_id,
                                 item_ask.question,
                                 item_ask.options,
@@ -4854,6 +5502,9 @@ class WeComBotManager:
                                 privacy_mode=False,
                                 include_workspace=bool(cur_cfg.get("include_workspace", True)),
                                 cancel_text=ask_cancel_lbl,
+                                multi_select=is_multi_pend,
+                                is_group=is_group_pend,
+                                allow_group_collab=allow_collab_pend,
                             )
                         await self._respond_update_card_inplace(
                             ws,
@@ -5157,8 +5808,11 @@ class WeComBotManager:
                 return
 
             # Plan 4: Mobile Settings Center in-place refresh (`cfg`)
+            # Serialized on dedicated config-write lock (NEVER chat_lock) with 5s callback Stage-1 budget.
             if act_low == "cfg":
-                is_view_only = arg.strip().lower().startswith("view:")
+                is_view_only = arg.strip().lower().startswith(("view:", "recheck:"))
+                is_group_cfg = str(chattype or "").strip().lower() == "group"
+                cfg_userids = [userid] if (is_group_cfg and userid) else None
                 bp_cfg = self.get_live_bound_project(cur_cfg)
                 cfg_scope_ctx: dict[str, Any] = {
                     "chat_key": scope_key,
@@ -5188,7 +5842,7 @@ class WeComBotManager:
                         try:
                             await self._send_frame(
                                 ws,
-                                build_update_msg_frame(req_id, locked_card),
+                                build_update_msg_frame(req_id, locked_card, userids=cfg_userids),
                                 wait_ack=False,
                                 timeout=4.0,
                             )
@@ -5200,19 +5854,50 @@ class WeComBotManager:
                     self._emit_log(f"远控已暂停，已拦截设置卡片修改 ({userid} -> {chatid}, key={event_key})")
                     return
 
-                pretool_hook_warning = ""
-                pretool_history_status = "成功"
-                if is_view_only:
-                    def _safe_get_hook_status() -> dict[str, Any] | None:
-                        try:
-                            hk_res = config_store.get_global_hook_status()
-                            return hk_res if isinstance(hk_res, dict) else None
-                        except Exception:
-                            return None
-
-                    hk_view = await asyncio.to_thread(_safe_get_hook_status)
+                def _safe_get_hook_status() -> dict[str, Any] | None:
                     try:
-                        updated_cfg_card, toast_lbl, changed_fields = await asyncio.to_thread(
+                        hk_res = config_store.get_global_hook_status()
+                        return hk_res if isinstance(hk_res, dict) else None
+                    except Exception:
+                        return None
+
+                def _sync_and_check_pretool_hook() -> tuple[dict[str, Any] | None, bool, str]:
+                    sync_err_local = ""
+                    synced_local = False
+                    hk_local: dict[str, Any] | None = None
+                    try:
+                        raw_hk = config_store.get_global_hook_status()
+                        if isinstance(raw_hk, dict):
+                            hk_local = raw_hk
+                    except Exception as exc_get:
+                        return None, False, str(exc_get)
+
+                    if (
+                        isinstance(hk_local, dict)
+                        and hk_local.get("installed")
+                        and hk_local.get("raw_enabled", hk_local.get("enabled"))
+                        and hk_local.get("needs_sync")
+                    ):
+                        try:
+                            config_store.install_global_hook(enabled=True)
+                            synced_local = True
+                        except Exception as exc_inst:
+                            sync_err_local = str(exc_inst)
+                        try:
+                            raw_hk2 = config_store.get_global_hook_status()
+                            if isinstance(raw_hk2, dict):
+                                hk_local = raw_hk2
+                        except Exception as exc_get2:
+                            if not sync_err_local:
+                                sync_err_local = str(exc_get2)
+                    return hk_local, synced_local, sync_err_local
+
+                async def _execute_cfg_work() -> dict[str, Any]:
+                    pretool_warn = ""
+                    hist_status = "成功"
+                    if is_view_only:
+                        hk_view = await asyncio.to_thread(_safe_get_hook_status)
+                        upd_card_v, toast_v, changed_v = await asyncio.to_thread(
                             self._call_with_optional_kwargs,
                             apply_mobile_setting_action,
                             arg,
@@ -5221,71 +5906,47 @@ class WeComBotManager:
                             hook_status=hk_view,
                             scope_ctx=cfg_scope_ctx,
                         )
-                    except Exception as exc:
-                        self._emit_log(f"处理移动端设置卡片异常: {exc}")
-                        return
-                else:
-                    # Serialize mutating cfg writes under chat_lock and re-read fresh disk config
-                    # inside the lock so concurrent toggle clicks never race on stale snapshots.
-                    async with self._get_chat_lock(scope_key):
-                        fresh_cfg = await asyncio.to_thread(load_config)
-                        if not bool(fresh_cfg.get("remote_control_enabled", True)):
-                            await _send_cfg_paused_card(fresh_cfg)
-                            self._emit_log(f"远控已暂停，已拦截设置卡片修改 ({userid} -> {chatid}, key={event_key})")
-                            return
-                        try:
-                            updated_cfg_card, toast_lbl, changed_fields = await asyncio.to_thread(
-                                self._call_with_optional_kwargs,
-                                apply_mobile_setting_action,
-                                arg,
-                                cfg=fresh_cfg,
-                                task_id=task_id,
-                                scope_ctx=cfg_scope_ctx,
-                            )
-                        except Exception as exc:
-                            self._emit_log(f"处理移动端设置卡片异常: {exc}")
-                            return
+                        return {
+                            "paused": False,
+                            "updated_card": upd_card_v,
+                            "toast": toast_v,
+                            "changed_fields": changed_v,
+                            "pretool_warning": "",
+                            "history_status": "成功",
+                        }
+
+                    # Serialize mutating cfg writes ONLY on the dedicated config-write lock (shared with fast DND
+                    # & push-mode), NEVER acquiring `self._get_chat_lock(scope_key)`!
+                    cfg_thr_lock = self._get_config_write_lock()
+                    async with self._get_cfg_write_async_lock():
+                        def _mutate_cfg_locked() -> tuple[bool, dict[str, Any], dict[str, Any] | None, str, dict[str, Any]]:
+                            with cfg_thr_lock:
+                                fresh_c = load_config()
+                                if not bool(fresh_c.get("remote_control_enabled", True)):
+                                    return True, fresh_c, None, "", {}
+                                upd_c, t_lbl, chg_f = self._call_with_optional_kwargs(
+                                    apply_mobile_setting_action,
+                                    arg,
+                                    cfg=fresh_c,
+                                    task_id=task_id,
+                                    scope_ctx=cfg_scope_ctx,
+                                )
+                                after_c = load_config()
+                                return False, after_c, upd_c, t_lbl, chg_f
+
+                        was_paused, after_cfg, upd_card_m, toast_m, changed_m = await asyncio.to_thread(
+                            _mutate_cfg_locked
+                        )
+                        if was_paused:
+                            return {"paused": True, "paused_cfg": after_cfg}
 
                         arg_parts = [p.strip().lower() for p in arg.strip().split(":") if p.strip()]
                         touched_pretool = (
-                            (isinstance(changed_fields, dict) and "pretool_approval_enabled" in changed_fields)
+                            (isinstance(changed_m, dict) and "pretool_approval_enabled" in changed_m)
                             or ("pretool" in arg_parts)
                         )
                         if touched_pretool:
-                            after_cfg = await asyncio.to_thread(load_config)
                             enabled_now = bool(after_cfg.get("pretool_approval_enabled", False))
-
-                            def _sync_and_check_pretool_hook() -> tuple[dict[str, Any] | None, bool, str]:
-                                sync_err_local = ""
-                                synced_local = False
-                                hk_local: dict[str, Any] | None = None
-                                try:
-                                    raw_hk = config_store.get_global_hook_status()
-                                    if isinstance(raw_hk, dict):
-                                        hk_local = raw_hk
-                                except Exception as exc_get:
-                                    return None, False, str(exc_get)
-
-                                if (
-                                    isinstance(hk_local, dict)
-                                    and hk_local.get("installed")
-                                    and hk_local.get("raw_enabled", hk_local.get("enabled"))
-                                    and hk_local.get("needs_sync")
-                                ):
-                                    try:
-                                        config_store.install_global_hook(enabled=True)
-                                        synced_local = True
-                                    except Exception as exc_inst:
-                                        sync_err_local = str(exc_inst)
-                                    try:
-                                        raw_hk2 = config_store.get_global_hook_status()
-                                        if isinstance(raw_hk2, dict):
-                                            hk_local = raw_hk2
-                                    except Exception as exc_get2:
-                                        if not sync_err_local:
-                                            sync_err_local = str(exc_get2)
-                                return hk_local, synced_local, sync_err_local
-
                             hk_live, hk_synced, hk_sync_err = await asyncio.to_thread(_sync_and_check_pretool_hook)
                             if hk_synced:
                                 self._emit_log("移动端切换高危拦截后已自动同步全局 Hook 配置")
@@ -5297,27 +5958,27 @@ class WeComBotManager:
                                 hook_status=hk_live,
                                 sync_error=hk_sync_err,
                             )
-                            toast_lbl = pt_info["toast"]
-                            updated_cfg_card = self._call_with_optional_kwargs(
+                            toast_m = pt_info["toast"]
+                            upd_card_m = self._call_with_optional_kwargs(
                                 build_mobile_settings_card,
                                 after_cfg,
                                 view="safety",
                                 task_id=task_id,
-                                status_note=toast_lbl,
+                                status_note=toast_m,
                                 hook_status=hk_live,
                                 hook_sync_error=hk_sync_err,
                                 scope_ctx=cfg_scope_ctx,
                             )
                             if pt_info["state"] in ("saved_inactive", "needs_pc_fix"):
-                                pretool_history_status = "部分成功"
+                                hist_status = "部分成功"
                                 if pt_info["state"] == "saved_inactive":
-                                    pretool_hook_warning = (
+                                    pretool_warn = (
                                         f"⚠️ **高危审批提醒（{pt_info['summary_line']}）**\n"
                                         "手机端已保存「高危操作远程审批」开关，但全局 Hook 尚未就绪，当前不会自动触发高危拦截。\n"
                                         "👉 请在电脑端推送助手安装并启用全局 Hook，重启 Antigravity 后即可生效。"
                                     )
                                 else:
-                                    pretool_hook_warning = (
+                                    pretool_warn = (
                                         f"⚠️ **高危审批提醒（{pt_info['summary_line']}）**\n"
                                         "手机端已保存「高危操作远程审批」开关，但全局 Hook 同步或配置异常，当前可能无法正常拦截。\n"
                                         "👉 请在电脑端推送助手重新同步并修复全局 Hook，重启 Antigravity 后即可生效。"
@@ -5326,10 +5987,101 @@ class WeComBotManager:
                                     f"移动端开启高危审批，但全局 Hook 状态={pt_info['state']} ({pt_info['summary_line']})"
                                 )
                             elif (not enabled_now) and hk_sync_err:
-                                pretool_history_status = "部分成功"
+                                hist_status = "部分成功"
 
-                if (not ws.closed) and req_id and task_id:
-                    upd_frame = build_update_msg_frame(req_id, updated_cfg_card)
+                        return {
+                            "paused": False,
+                            "updated_card": upd_card_m,
+                            "toast": toast_m,
+                            "changed_fields": changed_m,
+                            "pretool_warning": pretool_warn,
+                            "history_status": hist_status,
+                        }
+
+                cfg_task = asyncio.create_task(_execute_cfg_work())
+                custom_cfg_budget = getattr(self, "_CFG_STAGE1_BUDGET_SEC", None)
+                if custom_cfg_budget is not None:
+                    cfg_budget = max(0.05, float(custom_cfg_budget))
+                else:
+                    cfg_budget = min(2.5, max(0.3, 3.8 - (time.monotonic() - cb_started_mono)))
+
+                done_cfg, _pending_cfg = await asyncio.wait({cfg_task}, timeout=cfg_budget)
+                cfg_used_stage1 = cfg_task not in done_cfg
+
+                if cfg_used_stage1:
+                    # Exceeded Stage-1 budget -> send immediate Stage-1 progress ack within WeCom's 5s window!
+                    if (not ws.closed) and req_id and task_id:
+                        orig_cfg_s1 = self._get_remembered_card(task_id)
+                        stage1_card = build_updated_card(
+                            task_id,
+                            original_card=orig_cfg_s1,
+                            replace_text="⏳ 正在处理设置，请稍候...",
+                            sub_title_override="⏳ 正在处理设置并同步配置，完成后将自动送上最新设置卡片…",
+                            lock_buttons=True,
+                            clicked_key=event_key,
+                        )
+                        try:
+                            await self._send_frame(
+                                ws,
+                                build_update_msg_frame(req_id, stage1_card, userids=cfg_userids),
+                                wait_ack=False,
+                                timeout=2.0,
+                            )
+                        except Exception as exc:
+                            self._emit_log(f"更新设置卡片 Stage-1 处理中状态失败: {exc}")
+
+                try:
+                    cfg_res = await cfg_task
+                except Exception as exc:
+                    self._emit_log(f"处理移动端设置卡片异常: {exc}")
+                    if cfg_used_stage1:
+                        await self._send_notice_with_response_fallback(
+                            f"❌ 处理设置失败：{exc}",
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                        )
+                    return
+
+                if cfg_res.get("paused"):
+                    if cfg_used_stage1:
+                        await self._send_notice_with_response_fallback(
+                            "⏸️ 电脑端已暂停远程控制，本次设置修改未生效。",
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                        )
+                    else:
+                        await _send_cfg_paused_card(cfg_res.get("paused_cfg") or cur_cfg)
+                    self._emit_log(f"远控已暂停，已拦截设置卡片修改 ({userid} -> {chatid}, key={event_key})")
+                    return
+
+                updated_cfg_card = cfg_res.get("updated_card")
+                toast_lbl = str(cfg_res.get("toast") or "").strip()
+                changed_fields = cfg_res.get("changed_fields")
+                pretool_hook_warning = str(cfg_res.get("pretool_warning") or "").strip()
+                pretool_history_status = str(cfg_res.get("history_status") or "成功").strip()
+
+                if cfg_used_stage1:
+                    if isinstance(updated_cfg_card, dict) and updated_cfg_card:
+                        fresh_card = dict(updated_cfg_card)
+                        fresh_card["task_id"] = make_task_id("cfg")
+                        await self._send_proactive_card_with_response_fallback(
+                            fresh_card,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                            context_label="移动端设置更新后新卡片",
+                        )
+                    if toast_lbl and not pretool_hook_warning:
+                        await self._send_notice_with_response_fallback(
+                            f"✅ {toast_lbl}",
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                        )
+                elif (not ws.closed) and req_id and task_id and isinstance(updated_cfg_card, dict):
+                    upd_frame = build_update_msg_frame(req_id, updated_cfg_card, userids=cfg_userids)
                     try:
                         try:
                             upd_ack = await self._send_frame(ws, upd_frame, wait_ack=True, timeout=2.5)
@@ -5349,7 +6101,7 @@ class WeComBotManager:
                             )
                             await self._send_frame(
                                 ws,
-                                build_update_msg_frame(req_id, fb_locked),
+                                build_update_msg_frame(req_id, fb_locked, userids=cfg_userids),
                                 wait_ack=False,
                                 timeout=2.5,
                             )
@@ -5717,7 +6469,13 @@ class WeComBotManager:
 
                 if not str(vw_cmd or "").strip():
                     eff_vw_lbl = str(vw_label or "这道题已失效，请查看当前问题").strip()
-                    is_recoverable_vw = ("单选题" in eff_vw_lbl) or ("请至少选择" in eff_vw_lbl)
+                    is_recoverable_vw = (
+                        ("单选题" in eff_vw_lbl)
+                        or ("请至少选择" in eff_vw_lbl)
+                        or ("暂时连不上电脑" in eff_vw_lbl)
+                        or ("提交中" in eff_vw_lbl)
+                        or ("状态待核对" in eff_vw_lbl)
+                    )
                     if is_recoverable_vw:
                         hint_txt = f"⚠️ {eff_vw_lbl}"
                         await self._send_notice_with_response_fallback(
@@ -5756,14 +6514,91 @@ class WeComBotManager:
                     )
                     return
 
-                await _send_locked_advanced_update(
-                    "📥 已收到，正在提交...",
-                    default_card_type="vote_interaction",
-                    log_prefix="更新等待选择卡片状态失败",
+                vw_exec_task = asyncio.create_task(
+                    self._run_card_command_core(
+                        cmd_text=vw_cmd,
+                        replace_label=vw_label or "提交选择",
+                        event_key=event_key,
+                        userid=userid,
+                        chatid=chatid,
+                        cur_cfg=cur_cfg,
+                        cur_bot_id=cur_bot_id,
+                        scope_key=scope_key,
+                        chattype=chattype,
+                    )
                 )
-                await self._execute_card_command(
+                vw_budget = max(0.1, float(getattr(self, "_FAST_CARD_VERIFY_BUDGET_SEC", 2.5)))
+                vw_done, _vw_pend = await asyncio.wait({vw_exec_task}, timeout=vw_budget)
+
+                if vw_exec_task in vw_done:
+                    vw_err: Any = None
+                    try:
+                        vw_replies, vw_next_card, vw_next_card_only, vw_rbid, vw_rplan = vw_exec_task.result()
+                    except Exception as exc:
+                        vw_err = exc
+                        vw_replies = [f"❌ 提交选择时发生异常：{exc}"]
+                        vw_next_card, vw_next_card_only, vw_rbid, vw_rplan = None, False, "", []
+                    vw_outcome = self._classify_wait_choice_outcome(vw_replies, vw_next_card, vw_err)
+                    vw_fin = await self._finalize_wait_choice(task_id, vw_outcome)
+                    if vw_outcome == "confirmed":
+                        vw_done_lbl = str((vw_fin or {}).get("chosen_label") or "✅ 已提交").strip()[:18] or "✅ 已提交"
+                        await _send_locked_advanced_update(
+                            vw_done_lbl,
+                            default_card_type="vote_interaction",
+                            log_prefix="更新已确认等待选择卡片状态失败",
+                        )
+                    elif vw_outcome == "uncertain":
+                        await _send_locked_advanced_update(
+                            "⚠️ 状态待核对",
+                            default_card_type="vote_interaction",
+                            log_prefix="更新待核对等待选择卡片状态失败",
+                        )
+                    else:
+                        if task_id:
+                            self._unconsume_oneshot_card(task_id)
+                        await self._send_notice_with_response_fallback(
+                            "❌ 选择提交失败，可重新勾选并提交。",
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                        )
+                    await self._deliver_card_command_result(
+                        cmd_text=vw_cmd,
+                        replace_label=vw_label or "提交选择",
+                        event_key=event_key,
+                        userid=userid,
+                        chatid=chatid,
+                        cur_cfg=cur_cfg,
+                        cur_bot_id=cur_bot_id,
+                        scope_key=scope_key,
+                        response_url=response_url,
+                        replies=vw_replies,
+                        next_card=vw_next_card,
+                        next_card_only=vw_next_card_only,
+                        replay_batch_id=vw_rbid,
+                        replay_plan=vw_rplan,
+                    )
+                    return
+
+                await _send_locked_advanced_update(
+                    "📥 提交中，等待电脑确认...",
+                    default_card_type="vote_interaction",
+                    log_prefix="更新提交中等待选择卡片状态失败",
+                )
+                vw_err_slow: Any = None
+                try:
+                    vw_replies, vw_next_card, vw_next_card_only, vw_rbid, vw_rplan = await vw_exec_task
+                except Exception as exc:
+                    vw_err_slow = exc
+                    vw_replies = [f"❌ 提交选择时发生异常：{exc}"]
+                    vw_next_card, vw_next_card_only, vw_rbid, vw_rplan = None, False, "", []
+                vw_outcome_slow = self._classify_wait_choice_outcome(vw_replies, vw_next_card, vw_err_slow)
+                await self._finalize_wait_choice(task_id, vw_outcome_slow)
+                if vw_outcome_slow == "failed" and task_id:
+                    self._unconsume_oneshot_card(task_id)
+                await self._deliver_card_command_result(
                     cmd_text=vw_cmd,
-                    replace_label=vw_label or "已提交选择",
+                    replace_label=vw_label or "提交选择",
                     event_key=event_key,
                     userid=userid,
                     chatid=chatid,
@@ -5771,7 +6606,11 @@ class WeComBotManager:
                     cur_bot_id=cur_bot_id,
                     scope_key=scope_key,
                     response_url=response_url,
-                    chattype=chattype,
+                    replies=vw_replies,
+                    next_card=vw_next_card,
+                    next_card_only=vw_next_card_only,
+                    replay_batch_id=vw_rbid,
+                    replay_plan=vw_rplan,
                 )
                 return
 
@@ -6447,6 +7286,7 @@ class WeComBotManager:
                     ("cmd", "pending"), ("cmd", "bgtasks"),
                 )
                 or act_low in ("conv_prog", "pending_page", "bgtasks_page", "conv_peek", "task_detail")
+                or (act_low == "unread" and arg_low.startswith(("verify:", "ack:")))
             )
             if (not rc_enabled) and (not is_paused_readonly):
                 if (not ws.closed) and req_id and task_id:
@@ -6645,8 +7485,51 @@ class WeComBotManager:
                 )
                 return
 
-            # Bug 3: Terminal `wait_pick` callback (expired / desktop-handled / handoff) -> lock card + explicit text notice
+            # Issue 9: Waiting-choice button callback (`wait_pick`):
+            # - Retryable `not cmd_text` ("暂时连不上电脑" / "提交中" / "状态待核对") unlocks & unconsumes oneshot.
+            # - Valid `cmd_text` runs Stage-1 verification (2.5s budget) before claiming "✅ 已提交"!
             if act_low == "wait_pick" and (not cmd_text) and replace_label:
+                is_retryable_wp = any(
+                    tok in replace_label
+                    for tok in ("暂时连不上电脑", "提交中", "状态待核对", "请稍后重试")
+                )
+                if is_retryable_wp:
+                    if is_oneshot_action and task_id:
+                        self._unconsume_oneshot_card(task_id)
+                    orig_wp = self._get_remembered_card(task_id)
+                    upd_wp_card = (
+                        build_updated_card(
+                            task_id,
+                            original_card=orig_wp,
+                            replace_text=replace_label,
+                            sub_title_override=f"⚠️ {replace_label}，可稍后重新点击选项",
+                            lock_buttons=False,
+                            clicked_key=event_key,
+                        )
+                        if isinstance(orig_wp, dict) and orig_wp
+                        else None
+                    )
+                    await self._respond_update_card_inplace(
+                        ws,
+                        req_id=req_id,
+                        task_id=task_id,
+                        updated_card=upd_wp_card,
+                        replace_text=replace_label,
+                        lock_buttons=False,
+                        clicked_key=event_key,
+                        log_prefix="更新可重试等待选择按钮卡片失败",
+                    )
+                    await self._send_notice_with_response_fallback(
+                        f"⚠️ {replace_label}",
+                        chatid=chatid,
+                        bot_id=cur_bot_id,
+                        response_url=response_url,
+                    )
+                    self._emit_log(
+                        f"等待选择按钮暂不可提交，已解锁保留重试 ({userid} -> {chatid}, key={event_key}, label={replace_label})"
+                    )
+                    return
+
                 await self._respond_update_card_inplace(
                     ws,
                     req_id=req_id,
@@ -6667,10 +7550,141 @@ class WeComBotManager:
                 )
                 return
 
+            if act_low == "wait_pick" and bool(cmd_text):
+                orig_wp_card = self._get_remembered_card(task_id)
+                wp_exec_task = asyncio.create_task(
+                    self._run_card_command_core(
+                        cmd_text=cmd_text,
+                        replace_label=replace_label,
+                        event_key=event_key,
+                        userid=userid,
+                        chatid=chatid,
+                        cur_cfg=cur_cfg,
+                        cur_bot_id=cur_bot_id,
+                        scope_key=scope_key,
+                        chattype=chattype,
+                    )
+                )
+                wp_budget = max(0.1, float(getattr(self, "_FAST_CARD_VERIFY_BUDGET_SEC", 2.5)))
+                wp_done, _wp_pend = await asyncio.wait({wp_exec_task}, timeout=wp_budget)
+
+                if wp_exec_task in wp_done:
+                    wp_err: Any = None
+                    try:
+                        wp_replies, wp_next_card, wp_next_card_only, wp_rbid, wp_rplan = wp_exec_task.result()
+                    except Exception as exc:
+                        wp_err = exc
+                        wp_replies = [f"❌ 提交选择时发生异常：{exc}"]
+                        wp_next_card, wp_next_card_only, wp_rbid, wp_rplan = None, False, "", []
+                    wp_outcome = self._classify_wait_choice_outcome(wp_replies, wp_next_card, wp_err)
+                    wp_fin = await self._finalize_wait_choice(task_id, wp_outcome)
+                    if wp_outcome == "confirmed":
+                        wp_lbl = str((wp_fin or {}).get("chosen_label") or "✅ 已提交").strip()[:18] or "✅ 已提交"
+                        await self._respond_update_card_inplace(
+                            ws,
+                            req_id=req_id,
+                            task_id=task_id,
+                            replace_text=wp_lbl,
+                            lock_buttons=True,
+                            clicked_key=event_key,
+                            log_prefix="更新已确认等待选择卡片状态失败",
+                        )
+                    elif wp_outcome == "uncertain":
+                        await self._respond_update_card_inplace(
+                            ws,
+                            req_id=req_id,
+                            task_id=task_id,
+                            replace_text="⚠️ 状态待核对",
+                            lock_buttons=True,
+                            clicked_key=event_key,
+                            log_prefix="更新待核对等待选择卡片状态失败",
+                        )
+                    else:
+                        if task_id:
+                            self._unconsume_oneshot_card(task_id)
+                        retry_wp_card = (
+                            build_updated_card(
+                                task_id,
+                                original_card=orig_wp_card,
+                                replace_text="❌ 提交失败，可重试",
+                                sub_title_override="❌ 提交失败，请检查桌面端状态后重试",
+                                lock_buttons=False,
+                                clicked_key=event_key,
+                            )
+                            if isinstance(orig_wp_card, dict) and orig_wp_card
+                            else None
+                        )
+                        await self._respond_update_card_inplace(
+                            ws,
+                            req_id=req_id,
+                            task_id=task_id,
+                            updated_card=retry_wp_card,
+                            replace_text="❌ 提交失败，可重试",
+                            lock_buttons=False,
+                            clicked_key=event_key,
+                            log_prefix="更新失败可重试等待选择卡片状态失败",
+                        )
+                    await self._deliver_card_command_result(
+                        cmd_text=cmd_text,
+                        replace_label=replace_label,
+                        event_key=event_key,
+                        userid=userid,
+                        chatid=chatid,
+                        cur_cfg=cur_cfg,
+                        cur_bot_id=cur_bot_id,
+                        scope_key=scope_key,
+                        response_url=response_url,
+                        replies=wp_replies,
+                        next_card=wp_next_card,
+                        next_card_only=wp_next_card_only,
+                        replay_batch_id=wp_rbid,
+                        replay_plan=wp_rplan,
+                    )
+                    return
+
+                # Exceeded Stage-1 budget -> send Stage-1 "提交中" within WeCom 5s callback window!
+                await self._respond_update_card_inplace(
+                    ws,
+                    req_id=req_id,
+                    task_id=task_id,
+                    replace_text="📥 提交中，等待电脑确认...",
+                    lock_buttons=True,
+                    clicked_key=event_key,
+                    log_prefix="更新提交中等待选择卡片状态失败",
+                )
+                wp_err_slow: Any = None
+                try:
+                    wp_replies, wp_next_card, wp_next_card_only, wp_rbid, wp_rplan = await wp_exec_task
+                except Exception as exc:
+                    wp_err_slow = exc
+                    wp_replies = [f"❌ 提交选择时发生异常：{exc}"]
+                    wp_next_card, wp_next_card_only, wp_rbid, wp_rplan = None, False, "", []
+                wp_outcome_slow = self._classify_wait_choice_outcome(wp_replies, wp_next_card, wp_err_slow)
+                await self._finalize_wait_choice(task_id, wp_outcome_slow)
+                if wp_outcome_slow == "failed" and task_id:
+                    self._unconsume_oneshot_card(task_id)
+                await self._deliver_card_command_result(
+                    cmd_text=cmd_text,
+                    replace_label=replace_label,
+                    event_key=event_key,
+                    userid=userid,
+                    chatid=chatid,
+                    cur_cfg=cur_cfg,
+                    cur_bot_id=cur_bot_id,
+                    scope_key=scope_key,
+                    response_url=response_url,
+                    replies=wp_replies,
+                    next_card=wp_next_card,
+                    next_card_only=wp_next_card_only,
+                    replay_batch_id=wp_rbid,
+                    replay_plan=wp_rplan,
+                )
+                return
+
             # UX-4: Fast-verify-then-update (2.5s budget) for in-place card refreshes & local mutations
             is_fast_verify_action = bool(cmd_text) and (
                 act_low in ("conv_prog", "task_bg", "task_stop", "conv_bg", "conv_fg", "conv_use")
-                or (act_low == "unread" and (arg_low == "clear" or arg_low.startswith("clear:")))
+                or (act_low == "unread" and (arg_low == "clear" or arg_low.startswith(("clear:", "verify:", "ack:"))))
                 or (act_low == "media" and arg_low in ("cancel", "save", "save_desktop"))
                 or (act_low == "fsel" and (arg_low == "clear" or arg_low.startswith("clear:")))
             )
@@ -6755,8 +7769,59 @@ class WeComBotManager:
                             ).lower().startswith(("agy_tprog_", "tprog_"))
                             if (is_orig_checklist_card or next_has_checklist or next_card_only_v) and (not reply_failed_v):
                                 skip_proactive_text = True
+                    elif act_low == "unread" and arg_low.startswith("verify:") and next_is_same_ctype and next_card_v is not None:
+                        upd_st = await self._respond_update_card_inplace(
+                            ws,
+                            req_id=req_id,
+                            task_id=task_id,
+                            updated_card=next_card_v,
+                            replace_text=replace_label or "核对送达状态",
+                            lock_buttons=False,
+                            clicked_key=event_key,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                            fallback_new_card=next_card_v,
+                            log_prefix="原地刷新核对送达卡片失败",
+                        )
+                        if upd_st in ("confirmed", "unconfirmed", "fallback_sent"):
+                            skip_proactive_card = True
                     elif act_low in ("task_bg", "task_stop", "conv_bg", "conv_fg"):
-                        if next_is_same_ctype and next_card_v is not None and (is_orig_prog_card or act_low in ("task_bg", "task_stop")):
+                        is_task_stop_info = (
+                            act_low == "task_stop"
+                            and bool(full_text_v)
+                            and (
+                                full_text_v.lstrip().startswith("ℹ️")
+                                or ("ℹ️" in full_text_v)
+                                or ("需在电脑" in full_text_v)
+                            )
+                        )
+                        if is_task_stop_info:
+                            if is_oneshot_action and task_id:
+                                self._unconsume_oneshot_card(task_id)
+                            info_upd_card = (
+                                build_updated_card(
+                                    task_id,
+                                    original_card=orig_card,
+                                    replace_text="需电脑端停止",
+                                    sub_title_override="ℹ️ 该任务运行在电脑端，需在电脑端停止",
+                                    lock_buttons=False,
+                                    clicked_key=event_key,
+                                )
+                                if isinstance(orig_card, dict) and orig_card
+                                else None
+                            )
+                            await self._respond_update_card_inplace(
+                                ws,
+                                req_id=req_id,
+                                task_id=task_id,
+                                updated_card=info_upd_card,
+                                replace_text="需电脑端停止",
+                                lock_buttons=False,
+                                clicked_key=event_key,
+                                log_prefix="更新桌面端停止引导卡片失败",
+                            )
+                        elif next_is_same_ctype and next_card_v is not None and (is_orig_prog_card or act_low in ("task_bg", "task_stop")):
                             upd_st = await self._respond_update_card_inplace(
                                 ws,
                                 req_id=req_id,
@@ -7141,6 +8206,12 @@ class WeComBotManager:
         detail_reply = f"已执行卡片操作：{replace_label or cmd_text}"
         send_errcode = 0
         replay_any_priv = False
+        text_res: dict[str, Any] = {}
+        persist_chunks: list[str] = []
+        persist_states: list[str] = []
+        persist_indices: list[int] = []
+        persist_total = 0
+        persist_confirmed = 0
         if replay_plan:
             replay_any_priv = bool(cur_cfg.get("privacy_mode", False)) or any(
                 is_undelivered_item_private(it, cur_cfg)
@@ -7236,8 +8307,28 @@ class WeComBotManager:
                         elif not self._is_chat_activated(chatid):
                             self._notify_activation_needed(chatid, cur_bot_id)
 
-        # When proactive aibot_send_msg hits 846607, try callback response_url fallback (if present),
-        # prevent dangling await_prompt traps, log clearly, and alert primary bot when applicable.
+        # Build normalized per-chunk view from `text_res` for both 846607 unsent-only retry and undelivered persistence
+        raw_all_c = list(text_res.get("all_chunks") or []) if isinstance(text_res, dict) else []
+        raw_c_states = (
+            [str(s or "").strip().lower() for s in (text_res.get("chunk_states") or [])]
+            if isinstance(text_res, dict)
+            else []
+        )
+        if raw_all_c and len(raw_c_states) == len(raw_all_c):
+            all_c = raw_all_c
+            c_states = raw_c_states
+        elif isinstance(text_res, dict) and text_res.get("remaining_chunks"):
+            all_c = [str(c) for c in (text_res.get("remaining_chunks") or []) if str(c or "").strip()]
+            c_states = ["unsent"] * len(all_c)
+        elif full_text:
+            all_c = split_proactive_chunks(full_text, max_bytes=3400, conv_id=reply_conv_id)
+            c_states = ["unsent"] * len(all_c)
+        else:
+            all_c = []
+            c_states = []
+
+        # Issue 8A: On 846607, retry ONLY "unsent" chunks via response_url (<=3900B, ZERO truncation),
+        # NEVER resending "confirmed" or "unconfirmed" chunks and NEVER marking truncated replies as "成功"!
         if (not ok_reply) and send_errcode == WECOM_ERR_PROACTIVE_LIMIT:
             is_act_now = self._is_chat_activated(chatid)
             if response_url:
@@ -7252,28 +8343,97 @@ class WeComBotManager:
                         "请直接发一句「状态」即可永久激活主动推送与完整回复。"
                     )
                 if full_text:
-                    ru_ok, ru_detail = await self._async_send_via_response_url(
-                        response_url,
-                        text=f"{full_text}{tip_suffix}",
-                    )
+                    unsent_pairs = [
+                        (i + 1, c)
+                        for i, (c, s) in enumerate(zip(all_c, c_states))
+                        if s == "unsent"
+                    ]
+                    unconf_pairs = [
+                        (i + 1, c)
+                        for i, (c, s) in enumerate(zip(all_c, c_states))
+                        if s == "unconfirmed"
+                    ]
+                    confirmed_n = sum(1 for s in c_states if s == "confirmed")
+                    total_n = len(all_c)
+                    if unsent_pairs:
+                        unsent_list = [c for _, c in unsent_pairs]
+                        ru_payload, still_unsent, carried_n = _split_chunks_for_response_url(
+                            unsent_list,
+                            tip_suffix=tip_suffix,
+                            max_bytes=3900,
+                            conv_id=reply_conv_id,
+                        )
+                        ru_ok, ru_detail = await self._async_send_via_response_url(
+                            response_url,
+                            text=ru_payload,
+                        )
+                        if ru_ok:
+                            confirmed_n += carried_n
+                            if (not still_unsent) and (not unconf_pairs):
+                                ok_reply = True
+                                reply_status_card = "成功"
+                                detail_reply = (
+                                    f"{ru_detail}（原主动推送触发企微频控 846607）"
+                                    if is_act_now
+                                    else f"{ru_detail}（原主动推送命中 846607，已提示先发「状态」激活）"
+                                )
+                                self._emit_log(
+                                    f"卡片回复命中 846607，已自动通过 response_url 送达全部未发分段 ({userid} -> {chatid})"
+                                )
+                            else:
+                                ok_reply = False
+                                reply_status_card = "部分成功" if (confirmed_n > 0 or carried_n == 0) else "未确认"
+                                rem_total_n = len(still_unsent) + len(unconf_pairs)
+                                detail_reply = (
+                                    f"已确认 {confirmed_n}/{max(1, total_n)} 段，"
+                                    f"剩余 {rem_total_n} 段已暂存待补发"
+                                )
+                                # Build exact remaining chunks + states + 1-based original indices for persistence
+                                rem_entries: list[tuple[int, str, str]] = [
+                                    (orig_idx, txt_u, "unconfirmed") for orig_idx, txt_u in unconf_pairs
+                                ]
+                                if carried_n > 0:
+                                    for orig_idx, txt_s in unsent_pairs[carried_n:]:
+                                        rem_entries.append((orig_idx, txt_s, "unsent"))
+                                else:
+                                    base_idx = unsent_pairs[0][0]
+                                    extra_whole = len(unsent_pairs) - 1
+                                    split_tail_cnt = max(0, len(still_unsent) - extra_whole)
+                                    for s_i in range(split_tail_cnt):
+                                        rem_entries.append((base_idx, still_unsent[s_i], "unsent"))
+                                    for orig_idx, txt_s in unsent_pairs[1:]:
+                                        rem_entries.append((orig_idx, txt_s, "unsent"))
+                                rem_entries.sort(key=lambda tup: tup[0])
+                                persist_indices = [e[0] for e in rem_entries]
+                                persist_chunks = [e[1] for e in rem_entries]
+                                persist_states = [e[2] for e in rem_entries]
+                                persist_total = max(total_n, confirmed_n + len(persist_chunks))
+                                persist_confirmed = confirmed_n
+                                self._emit_log(
+                                    f"卡片回复命中 846607，response_url 已送达前段，剩余 {len(persist_chunks)} 段已转暂存 ({userid} -> {chatid})"
+                                )
+                        else:
+                            self._emit_log(f"卡片回复命中 846607，response_url 回退也失败: {ru_detail}")
+                    else:
+                        self._emit_log(
+                            f"卡片回复命中 846607，无未发分段可重发（未确认 {len(unconf_pairs)} 段保持原态待核对）"
+                        )
                 elif next_card is not None:
                     ru_ok, ru_detail = await self._async_send_via_response_url(
                         response_url,
                         template_card=next_card,
                     )
-                else:
-                    ru_ok, ru_detail = False, "无可回复内容"
-                if ru_ok:
-                    ok_reply = True
-                    reply_status_card = "成功"
-                    detail_reply = (
-                        f"{ru_detail}（原主动推送触发企微频控 846607）"
-                        if is_act_now
-                        else f"{ru_detail}（原主动推送命中 846607，已提示先发「状态」激活）"
-                    )
-                    self._emit_log(f"卡片回复命中 846607，已自动通过 response_url 送达 ({userid} -> {chatid})")
-                else:
-                    self._emit_log(f"卡片回复命中 846607，response_url 回退也失败: {ru_detail}")
+                    if ru_ok:
+                        ok_reply = True
+                        reply_status_card = "成功"
+                        detail_reply = (
+                            f"{ru_detail}（原主动推送触发企微频控 846607）"
+                            if is_act_now
+                            else f"{ru_detail}（原主动推送命中 846607，已提示先发「状态」激活）"
+                        )
+                        self._emit_log(f"卡片回复命中 846607，已自动通过 response_url 送达 ({userid} -> {chatid})")
+                    else:
+                        self._emit_log(f"卡片回复命中 846607，response_url 回退也失败: {ru_detail}")
 
             if not ok_reply:
                 if (
@@ -7295,6 +8455,49 @@ class WeComBotManager:
                 if not is_act_now:
                     self._notify_activation_needed(chatid, cur_bot_id)
 
+        # Issue 8A/8B: Persist remaining non-confirmed chunks for any failed/partial non-replay card command
+        if (not replay_plan) and (not ok_reply):
+            if not persist_chunks and all_c:
+                for pos_1, (ch_i, st_i) in enumerate(zip(all_c, c_states), 1):
+                    if st_i in ("unconfirmed", "unsent"):
+                        persist_indices.append(pos_1)
+                        persist_chunks.append(ch_i)
+                        persist_states.append(st_i)
+                persist_total = len(all_c)
+                persist_confirmed = sum(1 for s in c_states if s == "confirmed")
+            if persist_chunks:
+                priv_u = bool(cur_cfg.get("privacy_mode", False))
+                has_unconf_u = any(s == "unconfirmed" for s in persist_states)
+                deliv_st_u = "unconfirmed" if has_unconf_u else "unsent"
+                safe_reason_u = sanitize_undelivered_reason(detail_reply, privacy_mode=priv_u) or (
+                    "暂存待补发" if priv_u else "卡片回复未全部送达"
+                )
+                try:
+                    add_wecom_undelivered(
+                        {
+                            "source_kind": "card_reply",
+                            "event_name": "WeComCardAction",
+                            "workspace": "" if priv_u else "企业微信卡片",
+                            "summary": "隐私模式已隐藏" if priv_u else (replace_label or cmd_text)[:60],
+                            "reason": safe_reason_u,
+                            "text": "" if priv_u else "\n\n".join(persist_chunks),
+                            "message": "" if priv_u else "\n\n".join(persist_chunks),
+                            "chunks": [] if priv_u else list(persist_chunks),
+                            "chunk_states": [] if priv_u else list(persist_states),
+                            "chunk_indices": [] if priv_u else list(persist_indices),
+                            "total_chunks": persist_total or len(persist_chunks),
+                            "confirmed_chunks": persist_confirmed,
+                            "delivery_state": deliv_st_u,
+                            "target_chatid": chatid,
+                            "bot_id": cur_bot_id,
+                            "conversation_id": "" if priv_u else reply_conv_id,
+                            "privacy_mode": priv_u,
+                            "privacy_masked": priv_u,
+                        }
+                    )
+                except Exception as exc_u:
+                    self._emit_log(f"暂存卡片未送达分段失败: {exc_u}")
+
         if not ok_reply:
             self._emit_log(f"卡片点击回复发送失败 ({userid} -> {chatid}, key={event_key}): {detail_reply}")
 
@@ -7312,6 +8515,32 @@ class WeComBotManager:
                     "detail": safe_det,
                     "title": "企业微信卡片操作",
                     "message": f"补发结果：{safe_det}",
+                    "resend_message": "",
+                    "target_chatid": chatid,
+                    "source_chatid": chatid,
+                    "sender_userid": userid,
+                    "bot_id": cur_bot_id,
+                    "conversation_id": "",
+                    "pending_retry": False,
+                }
+            )
+            return
+
+        priv_card = bool(cur_cfg.get("privacy_mode", False))
+        if priv_card:
+            safe_det_c = sanitize_undelivered_reason(detail_reply, privacy_mode=True) or (
+                "卡片操作已完成" if ok_reply else "卡片操作未全部完成"
+            )
+            add_history_entry(
+                {
+                    "event_name": "WeComCardAction",
+                    "status": reply_status_card,
+                    "channel": "企业微信长连接",
+                    "workspace": "隐私保护",
+                    "summary": "[隐私模式] 卡片操作",
+                    "detail": safe_det_c,
+                    "title": "企业微信卡片操作",
+                    "message": "隐私模式已隐藏卡片操作与回复内容。",
                     "resend_message": "",
                     "target_chatid": chatid,
                     "source_chatid": chatid,
@@ -7523,6 +8752,7 @@ class WeComBotManager:
                         clear_fn,
                         chat_key=scope_key,
                         sender_userid=userid,
+                        batch_id=expected_bid,
                     )
                 except Exception as exc:
                     self._emit_log(f"取消慢下载清理暂存附件异常: {exc}")
@@ -7537,6 +8767,18 @@ class WeComBotManager:
                     close_all_inflight=False,
                 )
                 g_wait_pending.pop(media_key, None)
+            clear_fn = getattr(self.controller, "clear_staged_inbound_media", None)
+            if callable(clear_fn):
+                try:
+                    await asyncio.to_thread(
+                        self._call_with_optional_kwargs,
+                        clear_fn,
+                        chat_key=scope_key,
+                        sender_userid=userid,
+                        batch_id=expected_bid,
+                    )
+                except Exception as exc:
+                    self._emit_log(f"只发文字清理超时批次暂存附件异常: {exc}")
             loop = asyncio.get_running_loop()
 
             def _file_cb_to(file_path: str) -> tuple[bool, str]:
@@ -7831,6 +9073,45 @@ class WeComBotManager:
             and self._consume_pending_post_activation_welcome(userid, chatid)
         )
 
+        # Issue 11B: Zero-side-effect project bot first activation.
+        # Pure activation triggers ("激活", "1".."9", etc.) NEVER touch gate or controller;
+        # read-only status ("状态" / "/status") bypasses pending gate questions before querying status.
+        skip_gate_for_activation = False
+        if (
+            pending_post_activation_welcome
+            and (not media_items)
+            and (not quoted_target_prefix)
+            and (not quoted_req_id)
+        ):
+            norm_act = re.sub(r"\s+", "", str(text or voice_text or "")).strip().lower()
+            if norm_act in {"激活", "激活机器人", "激活助手", "启用", "1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+                act_reply = (
+                    "✅ 专属助手已激活！本次激活未触发任何答题或任务操作，下方为你展示快捷操作面板。"
+                )
+                if (not ws.closed) and req_id:
+                    try:
+                        await self._send_stream_reply(
+                            ws,
+                            req_id,
+                            f"act_{uuid.uuid4().hex[:10]}",
+                            act_reply,
+                            finish=True,
+                        )
+                    except Exception as exc:
+                        self._emit_log(f"发送激活确认流式消息失败: {exc}")
+                        await self._async_send_proactive(act_reply, chatid_override=chatid)
+                else:
+                    await self._async_send_proactive(act_reply, chatid_override=chatid)
+                await self._maybe_send_post_activation_welcome(
+                    chatid=chatid,
+                    cur_cfg=cur_cfg,
+                    bp=bp_msg,
+                    already_has_welcome_card=False,
+                )
+                return
+            if norm_act in {"状态", "/status", "status"}:
+                skip_gate_for_activation = True
+
         if quoted_multi_targets:
             start_multi_fn = getattr(self.controller, "start_quoted_multi_target_confirm", None)
             if callable(start_multi_fn):
@@ -7955,6 +9236,7 @@ class WeComBotManager:
             if (
                 text
                 and (not media_items)
+                and (not skip_gate_for_activation)
                 and gate_mgr_in is not None
                 and gate_mgr_in.has_pending_for_chat(chatid, bot_id=cur_bot_id)
             ):
@@ -7974,12 +9256,21 @@ class WeComBotManager:
                             rc_enabled=rc_enabled,
                             bot_id=cur_bot_id,
                             commit_reveal=False,
+                            chat_type=chattype,
                             out_meta=q_gate_meta,
                         )
                     )
                 except Exception:
                     q_handled, q_reply = False, ""
                 if q_handled:
+                    if str(q_gate_meta.get("reveal_delivery") or "").strip().lower() == "dm":
+                        q_reply = await self._deliver_dm_ask_reveal(
+                            gate_mgr_in,
+                            q_gate_meta,
+                            userid=userid,
+                            cur_cfg=cur_cfg,
+                            cur_bot_id=cur_bot_id,
+                        )
                     suppress_voice_q = bool(cur_cfg.get("privacy_mode", False)) or bool(
                         q_gate_meta.get("is_private_gate")
                     )
@@ -8333,6 +9624,7 @@ class WeComBotManager:
                                 f"附件下载完成但批次 {media_key}#{my_gen} 已取消，已跳过暂存队列写入"
                             )
                         else:
+                            staged_bid = f"{media_key}#{my_gen}"
                             try:
                                 await asyncio.to_thread(
                                     lambda: self._call_with_optional_kwargs(
@@ -8343,11 +9635,31 @@ class WeComBotManager:
                                         quoted_prefix=quoted_target_prefix,
                                         sender_userid=userid,
                                         failed_count=len(media_errors),
-                                        batch_id=f"{media_key}#{my_gen}",
+                                        batch_id=staged_bid,
                                     )
                                 )
                             except Exception as exc:
                                 self._emit_log(f"暂存企业微信附件异常: {exc}")
+                            # Issue 3: Close async race if user chose "只发文字"/"取消" while staging was in-flight
+                            with m_burst_lock:
+                                if self._is_media_gen_cancelled_unlocked(media_key, my_gen):
+                                    media_batch_cancelled = True
+                            if media_batch_cancelled:
+                                clear_fn_race = getattr(self.controller, "clear_staged_inbound_media", None)
+                                if callable(clear_fn_race):
+                                    try:
+                                        await asyncio.to_thread(
+                                            self._call_with_optional_kwargs,
+                                            clear_fn_race,
+                                            chat_key=scope_key,
+                                            sender_userid=userid,
+                                            batch_id=staged_bid,
+                                        )
+                                    except Exception as exc:
+                                        self._emit_log(f"竞态取消后清理暂存批次异常: {exc}")
+                                self._emit_log(
+                                    f"附件暂存期间批次 {staged_bid} 已取消，已立即清理该批次暂存"
+                                )
                 else:
                     try:
                         await asyncio.to_thread(
@@ -8527,6 +9839,8 @@ class WeComBotManager:
                     self._find_pending_ask_for_chat,
                     chatid,
                     cur_bot_id,
+                    userid=userid,
+                    chattype=chattype,
                 )
             except Exception:
                 has_ask_m, pending_ask_id_m = False, ""
@@ -8541,7 +9855,7 @@ class WeComBotManager:
         gate_reply_card: dict[str, Any] | None = None
         if text:
             gate_handled = False
-            if gate_mgr_in is not None:
+            if gate_mgr_in is not None and (not skip_gate_for_activation):
                 if not media_items:
                     try:
                         gate_handled, gate_reply = await asyncio.to_thread(
@@ -8558,6 +9872,7 @@ class WeComBotManager:
                                 rc_enabled=rc_enabled,
                                 bot_id=cur_bot_id,
                                 commit_reveal=False,
+                                chat_type=chattype,
                                 out_meta=gate_meta,
                             )
                         )
@@ -8565,6 +9880,14 @@ class WeComBotManager:
                         self._emit_log(f"处理审批/提问文字回复异常: {exc}")
                         gate_handled, gate_reply = False, ""
                     if gate_handled:
+                        if str(gate_meta.get("reveal_delivery") or "").strip().lower() == "dm":
+                            gate_reply = await self._deliver_dm_ask_reveal(
+                                gate_mgr_in,
+                                gate_meta,
+                                userid=userid,
+                                cur_cfg=cur_cfg,
+                                cur_bot_id=cur_bot_id,
+                            )
                         suppress_reply_card = True
                         replies = [gate_reply] if gate_reply else []
                         cand_g_card = gate_meta.get("reply_card")
@@ -8588,6 +9911,8 @@ class WeComBotManager:
                             self._find_pending_ask_for_chat,
                             chatid,
                             cur_bot_id,
+                            userid=userid,
+                            chattype=chattype,
                         )
                     except Exception:
                         has_ask, pending_ask_id = False, ""
@@ -8966,6 +10291,10 @@ class WeComBotManager:
                         async with exec_lock:
                             poller_stop = False
                             poller_task: asyncio.Task[Any] | None = None
+                            tracker: TranscriptProgressTracker | None = None
+                            detach_ev: asyncio.Event | None = None
+                            bp_poller = self.get_live_bound_project(cur_cfg)
+                            bp_pid_poller = str((bp_poller or {}).get("project_id") or "").strip()
                             is_file_send_cmd = bool(_FILE_SEND_CMD_RE.match(str(text or "").strip()))
                             if (not ws.closed) and req_id and (not is_file_send_cmd):
                                 poll_started_at = time.time()
@@ -8974,9 +10303,11 @@ class WeComBotManager:
                                     cur_bot_id,
                                     text=text,
                                     quoted_target_prefix=quoted_target_prefix,
+                                    chatid=chatid,
+                                    userid=userid,
+                                    scope_key=scope_key,
+                                    chattype=chattype,
                                 )
-                                bp_poller = self.get_live_bound_project(cur_cfg)
-                                bp_pid_poller = str((bp_poller or {}).get("project_id") or "").strip()
                                 bg_at_start = bool(
                                     active_cid
                                     and is_conv_backgrounded(
@@ -9009,7 +10340,8 @@ class WeComBotManager:
                                         ),
                                         conv_filter_fn=bp_filter,
                                         exclude_conv_ids=cli_exclude_ids,
-                                        allow_cli_fallback=True,
+                                        allow_cli_fallback=False,
+                                        allow_untargeted_discovery=False,
                                     )
                                     discover_ts: float | None = poll_started_at
                                     try:
@@ -9031,23 +10363,32 @@ class WeComBotManager:
                                                 (not poller_stop)
                                                 and (not ws.closed)
                                                 and (not stream_state["closed"])
-                                                and (not detach_ev.is_set())
+                                                and (detach_ev is None or not detach_ev.is_set())
                                             ):
                                                 sleep_task = asyncio.create_task(asyncio.sleep(poll_sec))
-                                                detach_task = asyncio.create_task(detach_ev.wait())
+                                                wait_tasks: set[asyncio.Task[Any]] = {sleep_task}
+                                                detach_task: asyncio.Task[Any] | None = None
+                                                if detach_ev is not None:
+                                                    detach_task = asyncio.create_task(detach_ev.wait())
+                                                    wait_tasks.add(detach_task)
                                                 try:
                                                     await asyncio.wait(
-                                                        {sleep_task, detach_task},
+                                                        wait_tasks,
                                                         return_when=asyncio.FIRST_COMPLETED,
                                                     )
                                                 finally:
-                                                    for _wt in (sleep_task, detach_task):
+                                                    for _wt in wait_tasks:
                                                         if not _wt.done():
                                                             _wt.cancel()
                                                     await asyncio.gather(
-                                                        sleep_task, detach_task, return_exceptions=True
+                                                        *wait_tasks, return_exceptions=True
                                                     )
-                                                if poller_stop or ws.closed or stream_state["closed"] or detach_ev.is_set():
+                                                if (
+                                                    poller_stop
+                                                    or ws.closed
+                                                    or stream_state["closed"]
+                                                    or (detach_ev is not None and detach_ev.is_set())
+                                                ):
                                                     break
                                                 if not stream_state["ai_ack_sent"]:
                                                     continue
@@ -9061,6 +10402,7 @@ class WeComBotManager:
                                                     bot_id=cur_bot_id,
                                                 ):
                                                     break
+                                                assert tracker is not None
                                                 changed, thinking_txt = await asyncio.to_thread(
                                                     tracker.poll,
                                                     discover_newer_than=discover_ts,
@@ -9070,7 +10412,7 @@ class WeComBotManager:
                                                     and thinking_txt
                                                     and (not poller_stop)
                                                     and (not ws.closed)
-                                                    and (not detach_ev.is_set())
+                                                    and (detach_ev is None or not detach_ev.is_set())
                                                     and stream_state["ai_ack_sent"]
                                                     and (not stream_state["closed"])
                                                 ):
@@ -9092,6 +10434,60 @@ class WeComBotManager:
 
                                     poller_task = asyncio.create_task(_progress_poller())
 
+                            def _on_target_resolved(info: dict[str, Any]) -> None:
+                                nonlocal poller_stop
+                                if not isinstance(info, dict):
+                                    return
+                                eff_cid = str(info.get("conv_id") or "").strip()
+                                cli_cid = str(info.get("cli_conv_id") or "").strip()
+                                engine_val = str(info.get("engine") or "").strip().lower()
+                                target_cid = cli_cid if (engine_val == "cli" and cli_cid) else eff_cid
+                                proj_name = str(info.get("project_name") or "").strip()
+                                conv_title = str(info.get("title") or "").strip()
+                                if tracker is not None and target_cid:
+                                    bind_fn = getattr(tracker, "bind_target", None)
+                                    if callable(bind_fn):
+                                        try:
+                                            bind_fn(
+                                                conv_id=target_cid,
+                                                project_name=proj_name,
+                                                title=conv_title,
+                                                allow_cli_fallback=(engine_val == "cli" and bool(target_cid)),
+                                            )
+                                        except Exception:
+                                            pass
+                                if target_cid:
+                                    try:
+                                        bg_now = bool(
+                                            is_conv_backgrounded(
+                                                target_cid,
+                                                scope_key=scope_key,
+                                                bot_id=cur_bot_id,
+                                            )
+                                        )
+                                    except Exception:
+                                        bg_now = False
+                                    try:
+                                        res_policy = resolve_effective_push_policy(
+                                            cur_cfg,
+                                            conv_id=target_cid,
+                                            chat_id=chatid,
+                                            chat_type=chattype,
+                                            bot_id=cur_bot_id,
+                                            project_id=bp_pid_poller,
+                                            sender_userid=userid,
+                                            is_backgrounded=bg_now,
+                                        )
+                                    except Exception:
+                                        res_policy = {}
+                                    if bg_now or (not bool(res_policy.get("stream_progress_enabled", True))):
+                                        poller_stop = True
+                                        if detach_ev is not None:
+                                            try:
+                                                loop.call_soon_threadsafe(detach_ev.set)
+                                            except Exception:
+                                                pass
+
                             try:
                                 replies = await asyncio.to_thread(
                                     self._call_with_optional_kwargs,
@@ -9105,6 +10501,7 @@ class WeComBotManager:
                                     chattype=chattype,
                                     consume_staged_media=consume_staged_media_flag,
                                     expected_media_batch_id=expected_media_batch_id,
+                                    on_target_resolved=_on_target_resolved,
                                 )
                             except Exception as exc:
                                 self._emit_log(f"处理企业微信指令异常: {exc}")
@@ -9270,6 +10667,8 @@ class WeComBotManager:
         unconfirmed_cnt = 0
         failed_cnt = 0
         remaining_chunks: list[str] = []
+        all_chunks: list[str] = []
+        all_chunk_states: list[str] = []
         last_err = ""
         card_sent_inline = False
         try:
@@ -9503,10 +10902,13 @@ class WeComBotManager:
                             chunks = [""] + fb_chunks
 
                     if chunks[0]:
+                        all_chunks.append(chunks[0])
                         if first_state == "confirmed":
                             confirmed_cnt += 1
+                            all_chunk_states.append("confirmed")
                         else:
                             unconfirmed_cnt += 1
+                            all_chunk_states.append("unconfirmed")
 
                     stream_state["closed"] = True
                     gap = 0.6 if len(chunks) > 6 else 0.45
@@ -9516,13 +10918,20 @@ class WeComBotManager:
                         ok_e, err_e = await self._async_send_proactive(extra, chatid_override=chatid)
                         if ok_e:
                             confirmed_cnt += 1
+                            all_chunks.append(extra)
+                            all_chunk_states.append("confirmed")
                         elif "未确认" in err_e or "未收到" in err_e:
                             unconfirmed_cnt += 1
                             last_err = err_e
+                            all_chunks.append(extra)
+                            all_chunk_states.append("unconfirmed")
                         else:
                             failed_cnt += 1
                             last_err = err_e
                             remaining_chunks = extra_list[idx_e:]
+                            for rem_ch in remaining_chunks:
+                                all_chunks.append(rem_ch)
+                                all_chunk_states.append("unsent")
                             break
 
                     if (
@@ -9571,24 +10980,38 @@ class WeComBotManager:
                         ok_e, err_e = await self._async_send_proactive(chunk, chatid_override=chatid)
                         if ok_e:
                             confirmed_cnt += 1
+                            all_chunks.append(chunk)
+                            all_chunk_states.append("confirmed")
                         elif "未确认" in err_e or "未收到" in err_e:
                             unconfirmed_cnt += 1
                             last_err = err_e
+                            all_chunks.append(chunk)
+                            all_chunk_states.append("unconfirmed")
                         else:
                             failed_cnt += 1
                             last_err = err_e
                             remaining_chunks = chunks[idx_c:]
+                            for rem_ch in remaining_chunks:
+                                all_chunks.append(rem_ch)
+                                all_chunk_states.append("unsent")
                             break
                         if idx_c + 1 < len(chunks):
                             await asyncio.sleep(gap)
 
                     if (not ws.closed) and stream_state["opened"] and not stream_state["closed"] and req_id:
+                        total_c = len(all_chunks) or len(chunks) or 1
                         if failed_cnt == 0 and unconfirmed_cnt == 0:
                             close_msg = "✅ 执行完成，结果已发送。"
                         elif failed_cnt == 0 and unconfirmed_cnt > 0:
-                            close_msg = "⚠️ 发送未确认，请发「未读」核对。"
+                            close_msg = (
+                                f"⚠️ 电脑已完成 · 发送未确认（已确认 {confirmed_cnt}/{total_c} 段）。"
+                                "结果已暂存，请点击「核对送达」或发「未读」核对并重发结果（无需重新执行）。"
+                            )
                         else:
-                            close_msg = "⚠️ 部分或全部结果未送达，请发「未读」或重试。"
+                            close_msg = (
+                                f"⚠️ 电脑已完成 · 结果确认 {confirmed_cnt}/{total_c} 段。"
+                                "未送达结果已暂存，请点击「补发剩余」/「核对送达」或发「未读」重发结果（无需重新执行）。"
+                            )
                         try:
                             await self._send_stream_reply(ws, req_id, stream_id, close_msg, finish=True)
                         except Exception:
@@ -9606,7 +11029,99 @@ class WeComBotManager:
         except Exception as exc:
             failed_cnt += 1
             last_err = str(exc)
+            if (not all_chunks) and full_text:
+                fb_ex_chunks = split_proactive_chunks(full_text, max_bytes=3400, conv_id=reply_conv_id)
+                all_chunks = list(fb_ex_chunks)
+                all_chunk_states = ["unsent"] * len(fb_ex_chunks)
+                remaining_chunks = list(fb_ex_chunks)
             self._emit_log(f"回复企业微信结果异常: {exc}")
+
+        # Issue 8B: Persist any non-confirmed segments from `<540s` or `>=540s` task replies to
+        # `wecom_undelivered.json` and send a task-result delivery card separating "重发结果" from "重新执行".
+        if failed_cnt > 0 or unconfirmed_cnt > 0:
+            kept_chunks: list[str] = []
+            kept_chunk_states: list[str] = []
+            kept_chunk_indices: list[int] = []
+            for pos_1, (ch_item, st_item) in enumerate(zip(all_chunks, all_chunk_states), 1):
+                if st_item in ("unconfirmed", "unsent"):
+                    kept_chunks.append(ch_item)
+                    kept_chunk_states.append(st_item)
+                    kept_chunk_indices.append(pos_1)
+            if (not kept_chunks) and remaining_chunks:
+                start_idx = confirmed_cnt + unconfirmed_cnt + 1
+                for off, ch_item in enumerate(remaining_chunks):
+                    kept_chunks.append(ch_item)
+                    kept_chunk_states.append("unsent")
+                    kept_chunk_indices.append(start_idx + off)
+            if kept_chunks:
+                priv_und = bool(cur_cfg.get("privacy_mode", False)) or bool(gate_meta.get("is_private_gate"))
+                bp_und = self.get_live_bound_project(cur_cfg)
+                proj_und = "" if priv_und else (
+                    str((bp_und or {}).get("project_name") or "").strip()
+                    or extract_conv_context_tag(full_text)
+                )
+                unsent_n_u = sum(1 for s in kept_chunk_states if s == "unsent")
+                unconf_n_u = sum(1 for s in kept_chunk_states if s == "unconfirmed")
+                deliv_st_u = "unconfirmed" if unconf_n_u > 0 else "unsent"
+                total_c_u = len(all_chunks) or (confirmed_cnt + len(kept_chunks)) or 1
+                saved_undeliv: dict[str, Any] = {}
+                try:
+                    saved_undeliv = add_wecom_undelivered(
+                        {
+                            "source_kind": "task_result",
+                            "event_name": "WeComRemote",
+                            "workspace": "" if priv_und else proj_und,
+                            "summary": "隐私模式已隐藏" if priv_und else (text or "任务执行结果")[:60],
+                            "reason": sanitize_undelivered_reason(last_err, privacy_mode=priv_und)
+                            or ("暂存待补发" if priv_und else "长任务结果未全部送达"),
+                            "text": "" if priv_und else "\n\n".join(kept_chunks),
+                            "message": "" if priv_und else "\n\n".join(kept_chunks),
+                            "chunks": [] if priv_und else list(kept_chunks),
+                            "chunk_states": [] if priv_und else list(kept_chunk_states),
+                            "chunk_indices": [] if priv_und else list(kept_chunk_indices),
+                            "total_chunks": total_c_u,
+                            "confirmed_chunks": confirmed_cnt,
+                            "delivery_state": deliv_st_u,
+                            "target_chatid": chatid,
+                            "bot_id": cur_bot_id,
+                            "conversation_id": "" if priv_und else reply_conv_id,
+                            "privacy_mode": priv_und,
+                            "privacy_masked": priv_und,
+                        }
+                    )
+                except Exception as exc_su:
+                    self._emit_log(f"暂存未送达任务结果失败: {exc_su}")
+
+                saved_uid = str((saved_undeliv or {}).get("id") or "").strip()
+                if (
+                    saved_uid
+                    and bool(cur_cfg.get("wecom_bot_interactive_cards", True))
+                    and ((not ws.closed) or bool(response_url))
+                ):
+                    try:
+                        deliv_card = build_task_result_delivery_card(
+                            saved_uid,
+                            total_chunks=total_c_u,
+                            confirmed_chunks=confirmed_cnt,
+                            unsent_chunks=unsent_n_u,
+                            unconfirmed_chunks=unconf_n_u,
+                            chunk_states=kept_chunk_states,
+                            chunk_indices=kept_chunk_indices,
+                            conv_id="" if priv_und else reply_conv_id,
+                            project_name="" if priv_und else proj_und,
+                            summary="" if priv_und else (text or "任务执行结果")[:40],
+                            privacy_mode=priv_und,
+                            verify_mode=False,
+                        )
+                        await self._send_proactive_card_with_response_fallback(
+                            deliv_card,
+                            chatid=chatid,
+                            bot_id=cur_bot_id,
+                            response_url=response_url,
+                            context_label="任务结果补发卡片",
+                        )
+                    except Exception as exc_dc:
+                        self._emit_log(f"发送任务结果补发卡片失败: {exc_dc}")
 
         # Bug 7: Send Step-1 text/voice 8h exemption confirm card after text reply
         if gate_reply_card is not None and failed_cnt == 0:
@@ -9844,40 +11359,46 @@ class WeComBotManager:
                 )
                 is_priv_probe = is_undelivered_item_private(item, cur_cfg)
 
-                # Bug 8: Chunk-aware replay for batch 'unsent_only' preserves 'unconfirmed' chunks untouched
+                # Bug 8 / Issue 8B: Chunk-aware replay for 'unsent_only' preserves 'unconfirmed' chunks untouched
                 preserved_unconfirmed_chunks: list[str] = []
                 selected_chunks: list[str] | None = None
-                if (
-                    (not is_priv_probe)
-                    and replay_mode == "unsent_only"
-                    and raw_chunks
-                    and len(raw_chunk_states) == len(raw_chunks)
-                ):
-                    preserved_unconfirmed_chunks = [
-                        ch for ch, st in zip(raw_chunks, raw_chunk_states) if st == "unconfirmed"
-                    ]
-                    unsent_only_chunks = [
-                        ch for ch, st in zip(raw_chunks, raw_chunk_states) if st == "unsent"
-                    ]
-                    if not unsent_only_chunks:
-                        if preserved_unconfirmed_chunks:
+                if (not is_priv_probe) and replay_mode == "unsent_only":
+                    if raw_chunks and len(raw_chunk_states) == len(raw_chunks):
+                        preserved_unconfirmed_chunks = [
+                            ch for ch, st in zip(raw_chunks, raw_chunk_states) if st == "unconfirmed"
+                        ]
+                        unsent_only_chunks = [
+                            ch for ch, st in zip(raw_chunks, raw_chunk_states) if st == "unsent"
+                        ]
+                        if not unsent_only_chunks:
+                            if preserved_unconfirmed_chunks:
+                                if item_id:
+                                    await asyncio.to_thread(
+                                        _restore_items,
+                                        {item_id},
+                                        state="unconfirmed",
+                                        remaining_chunks=preserved_unconfirmed_chunks,
+                                        chunk_states=["unconfirmed"] * len(preserved_unconfirmed_chunks),
+                                    )
+                                    handled_ids.add(item_id)
+                                unconfirmed_items += 1
+                                continue
                             if item_id:
-                                await asyncio.to_thread(
-                                    _restore_items,
-                                    {item_id},
-                                    state="unconfirmed",
-                                    remaining_chunks=preserved_unconfirmed_chunks,
-                                    chunk_states=["unconfirmed"] * len(preserved_unconfirmed_chunks),
-                                )
+                                await asyncio.to_thread(_confirm_item, item_id)
                                 handled_ids.add(item_id)
-                            unconfirmed_items += 1
+                            confirmed_items += 1
                             continue
+                        selected_chunks = unsent_only_chunks
+                    elif prior_state == "unconfirmed":
                         if item_id:
-                            await asyncio.to_thread(_confirm_item, item_id)
+                            await asyncio.to_thread(
+                                _restore_items,
+                                {item_id},
+                                state="unconfirmed",
+                            )
                             handled_ids.add(item_id)
-                        confirmed_items += 1
+                        unconfirmed_items += 1
                         continue
-                    selected_chunks = unsent_only_chunks
 
                 # Bug 2: Unified privacy-safe rendering (zero workspace/path/plaintext leak when private)
                 full_redacted, safe_chunks, safe_reason, is_priv = render_undelivered_item_for_send(
@@ -9909,8 +11430,11 @@ class WeComBotManager:
                     continue
 
                 dup_warn = (
-                    "⚠️ 该条此前状态为「未确认」，本次补发可能重复。\n"
-                    if (prior_state == "unconfirmed" and not preserved_unconfirmed_chunks)
+                    "⚠️ 该条此前状态为「未确认」，本次按你的确认重发结果（若此前已收到可能出现重复）。\n"
+                    if (
+                        (prior_state == "unconfirmed" or "unconfirmed" in raw_chunk_states)
+                        and not preserved_unconfirmed_chunks
+                    )
                     else ""
                 )
                 header = (
