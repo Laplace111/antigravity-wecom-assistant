@@ -443,7 +443,7 @@ _CARD_HEADER_PROJ_RE = re.compile(
     re.MULTILINE,
 )
 _EXPLICIT_TARGET_PREFIX_RE = re.compile(
-    r"^(?:[#＃]?(?:apv|ask)_[0-9a-fA-F]{6,24}(?:[\s:：,，]|$)|[#＃][0-9a-fA-F]{4,36}(?:[\s:：]|$)|[\[\【][1-9][\]\】](?:[\s:：]|$)|/(?:use|cd|help|h|status|stop|cancel|projects|list|task|newtask)\b)",
+    r"^(?:[#＃]?(?:apv|ask)_[0-9a-fA-F]{6,24}(?:[\s:：,，]|$)|[#＃][0-9a-fA-F]{4,36}(?:[\s:：]|$)|[\[\【][1-9][\]\】](?:[\s:：]|$)|/(?:use|cd|help|h|status|stop|cancel|projects|list|task|newtask|quota|usage)\b)",
     re.IGNORECASE,
 )
 _GLOBAL_NAV_CMDS = {
@@ -454,6 +454,7 @@ _GLOBAL_NAV_CMDS = {
     "未读", "查看未读", "断线暂存", "补发", "补发全部", "清空未读",
     "编号", "固定编号", "固定列表", "槽位",
     "状态", "/status", "进行中", "看板", "任务看板", "活跃看板",
+    "/quota", "/usage", "quota", "usage", "额度剩余", "剩余额度", "额度", "查额度", "查看额度", "额度查询", "查询额度", "查额度剩余", "查看额度剩余", "模型额度", "配额", "剩余配额", "配额剩余", "查配额", "查看配额",
     "设置", "设置中心", "任务表单",
     "静音", "免打扰", "取消静音", "取消免打扰",
     "审批状态", "恢复审批",
@@ -8096,6 +8097,8 @@ class WeComBotManager:
                     ("正在上传并发送文件" in clean_ack)
                     or ("正在上传" in clean_ack)
                     or ("正在发送文件" in clean_ack)
+                    or ("正在查询账户额度" in clean_ack)
+                    or ("正在查询额度" in clean_ack)
                 )
                 first_fb_id = pre_fb_id if ((not stream_state["opened"]) and (not is_non_ai_ack)) else ""
                 await self._send_stream_reply(
@@ -8942,6 +8945,7 @@ class WeComBotManager:
                                 sender_userid=userid,
                                 bot_id=cur_bot_id,
                                 chattype=chattype,
+                                send_ack=_ack_cb,
                             )
                             if isinstance(fast_res, tuple) and len(fast_res) == 4 and bool(fast_res[0]):
                                 fast_handled = True

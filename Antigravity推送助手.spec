@@ -113,8 +113,8 @@ EXCLUDES = [
 
 VERSION_INFO = VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(1, 0, 0, 0),
-        prodvers=(1, 0, 0, 0),
+        filevers=(1, 1, 0, 0),
+        prodvers=(1, 1, 0, 0),
         mask=0x3F,
         flags=0x0,
         OS=0x40004,
@@ -130,11 +130,11 @@ VERSION_INFO = VSVersionInfo(
                     [
                         StringStruct("CompanyName", "Community Open Source"),
                         StringStruct("FileDescription", "Unofficial WeCom Push & Control Assistant for Antigravity（非官方企业微信推送与桌面托盘）"),
-                        StringStruct("FileVersion", "1.0.0.0"),
+                        StringStruct("FileVersion", "1.1.0.0"),
                         StringStruct("InternalName", "Antigravity推送助手"),
                         StringStruct("OriginalFilename", "Antigravity推送助手.exe"),
                         StringStruct("ProductName", "Unofficial WeCom Push & Control Assistant for Antigravity"),
-                        StringStruct("ProductVersion", "1.0.0.0"),
+                        StringStruct("ProductVersion", "1.1.0.0"),
                     ],
                 )
             ]

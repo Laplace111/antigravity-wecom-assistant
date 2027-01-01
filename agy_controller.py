@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -82,6 +83,7 @@ from config_store import (
     update_selection_if_version,
     update_wecom_undelivered,
 )
+from net_utils import redact_secrets
 from path_security import (
     get_windows_desktop_dir,
     get_windows_downloads_dir,
@@ -133,6 +135,7 @@ from wecom_cards import (
     build_project_selected_card,
     build_project_task_picker_card,
     build_projects_list_card,
+    build_quota_card,
     build_recent_convs_card,
     build_route_confirm_card,
     build_running_tasks_card,
@@ -431,6 +434,34 @@ _FAST_BGTASKS_CMDS = frozenset({
     "查看后台",
     "后台列表",
 })
+_FAST_QUOTA_CMDS = frozenset({
+    "/quota",
+    "/usage",
+    "quota",
+    "usage",
+    "额度剩余",
+    "剩余额度",
+    "额度",
+    "查额度",
+    "查看额度",
+    "额度查询",
+    "查询额度",
+    "查额度剩余",
+    "查看额度剩余",
+    "模型额度",
+    "配额",
+    "剩余配额",
+    "配额剩余",
+    "查配额",
+    "查看配额",
+})
+QUOTA_CMD_TIMEOUT_SEC = 25
+_QUOTA_MODELS_PREFIX_RE = re.compile(r"^\s*models\s+within\s+this\s+group\s*:\s*", re.IGNORECASE)
+_QUOTA_PCT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
+_QUOTA_AUTH_ERR_RE = re.compile(
+    r"(?:not\s+logged\s+in|please\s+log\s*in|agy\s+login|unauthenticated|unauthorized|credential|sign\s*in|expired\s+token)",
+    re.IGNORECASE,
+)
 _SWITCH_CONV_MENU_CMDS = frozenset({
     "切换对话",
     "换对话",
@@ -572,6 +603,357 @@ def _parse_iso_timestamp_compat(raw: str) -> float:
         return dt.timestamp()
     except Exception:
         return 0.0
+
+
+def _quota_group_display_name(raw_name: str) -> str:
+    clean = str(raw_name or "").strip()
+    low = clean.lower()
+    if low == "gemini models":
+        return "Gemini 模型"
+    if low in ("claude and gpt models", "claude & gpt models"):
+        return "Claude & GPT 模型"
+    return clean or "模型额度"
+
+
+def _quota_bucket_display_name(window: str, raw_name: str) -> str:
+    w = str(window or "").strip().lower()
+    bn = str(raw_name or "").strip()
+    bn_low = bn.lower()
+    if w in ("weekly", "week", "7d") or "weekly" in bn_low or "周" in bn:
+        return "周额度"
+    if (
+        w in ("5h", "5hour", "5-hour", "five_hour")
+        or "five hour" in bn_low
+        or "5-hour" in bn_low
+        or "5h" in bn_low
+        or "5小时" in bn
+        or "5 小时" in bn
+    ):
+        return "5 小时额度"
+    if w in ("daily", "day", "24h", "1d") or "daily" in bn_low or "日" in bn:
+        return "日额度"
+    return bn or (w if w else "额度")
+
+
+def _format_quota_bar(pct: int, width: int = 10) -> str:
+    clamped = max(0, min(100, int(pct)))
+    if clamped <= 0:
+        filled = 0
+    elif clamped >= 100:
+        filled = width
+    else:
+        filled = max(1, min(width - 1, int(clamped * width / 100.0 + 0.5)))
+    return ("█" * filled) + ("░" * (width - filled))
+
+
+def _quota_level_icon(pct: int) -> str:
+    if pct >= 50:
+        return "🟢"
+    if pct >= 20:
+        return "🟡"
+    if pct > 0:
+        return "🟠"
+    return "🔴"
+
+
+def _format_quota_countdown_cn(remaining_sec: int) -> str:
+    sec = max(0, int(remaining_sec))
+    if sec >= 86400:
+        days, rem = divmod(sec, 86400)
+        hours = rem // 3600
+        return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+    if sec >= 3600:
+        hours, rem = divmod(sec, 3600)
+        mins = rem // 60
+        return f"{hours} 小时 {mins} 分" if mins else f"{hours} 小时"
+    if sec >= 60:
+        return f"{sec // 60} 分"
+    return "不足 1 分钟"
+
+
+def _format_quota_reset_info(reset_time: str, now_ts: float) -> tuple[str, str]:
+    """Return `(short_local_label, chinese_detail_suffix)` for a quota reset RFC3339 timestamp."""
+    dt = _parse_iso_datetime_compat(reset_time)
+    if dt is None:
+        return ("", "")
+    try:
+        local_dt = dt.astimezone() if dt.tzinfo is not None else dt
+        reset_short = local_dt.strftime("%m-%d %H:%M")
+        delta = int(round(dt.timestamp() - now_ts))
+    except Exception:
+        return ("", "")
+    if delta <= 0:
+        return (reset_short, f"（{reset_short} 重置 · 即将刷新）")
+    return (reset_short, f"（{reset_short} 重置 · 约 {_format_quota_countdown_cn(delta)}后）")
+
+
+def _safe_quota_fraction(raw_frac: Any, raw_pct: Any = None) -> float | None:
+    if raw_frac is not None and not isinstance(raw_frac, bool):
+        try:
+            fval = float(raw_frac)
+            if math.isfinite(fval):
+                return max(0.0, min(1.0, fval))
+        except (TypeError, ValueError):
+            pass
+    if raw_pct is not None and not isinstance(raw_pct, bool):
+        try:
+            pval = float(str(raw_pct).strip().rstrip("%"))
+            if math.isfinite(pval):
+                return max(0.0, min(1.0, pval / 100.0))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _parse_quota_tsv(raw_text: str) -> list[dict[str, Any]]:
+    """Fallback parser for `agy usage` TSV output (`group\\tbucket\\t35%\\treset_time`)."""
+    groups_map: dict[str, dict[str, Any]] = {}
+    ordered_groups: list[dict[str, Any]] = []
+    for ln in (raw_text or "").splitlines():
+        if "\t" not in ln:
+            continue
+        cols = ln.split("\t")
+        if len(cols) < 3:
+            continue
+        g_name = cols[0].strip()
+        b_name = cols[1].strip()
+        pct_raw = cols[2].strip()
+        reset_raw = cols[3].strip() if len(cols) >= 4 else ""
+        if not g_name or not b_name:
+            continue
+        m_pct = _QUOTA_PCT_RE.match(pct_raw)
+        if not m_pct:
+            continue
+        frac = _safe_quota_fraction(None, m_pct.group(1))
+        if frac is None:
+            continue
+        b_low = b_name.lower()
+        win = "weekly" if "week" in b_low else ("5h" if ("five hour" in b_low or "5h" in b_low or "5-hour" in b_low) else "")
+        grp = groups_map.get(g_name)
+        if grp is None:
+            grp = {
+                "name": g_name,
+                "display_name": _quota_group_display_name(g_name),
+                "description": "",
+                "models_text": "",
+                "buckets": [],
+            }
+            groups_map[g_name] = grp
+            ordered_groups.append(grp)
+        grp["buckets"].append(
+            {
+                "id": "",
+                "name": b_name,
+                "window": win,
+                "display_name": _quota_bucket_display_name(win, b_name),
+                "remaining_fraction": frac,
+                "remaining_pct": int(round(frac * 100.0)),
+                "reset_time": reset_raw,
+                "description": "",
+            }
+        )
+    return ordered_groups
+
+
+def _parse_usage_json_obj(stdout: str) -> dict[str, Any] | None:
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and (
+                    "command" in obj or "status" in obj or "response" in obj or "error" in obj
+                ):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def parse_agy_usage_output(
+    stdout: str,
+    *,
+    stderr: str = "",
+    returncode: int = 0,
+) -> dict[str, Any]:
+    """Parse `agy usage --json` (or plain TSV) output into a normalized quota dict."""
+    parsed = _parse_usage_json_obj(stdout)
+    if isinstance(parsed, dict):
+        status = str(parsed.get("status") or "").strip().upper()
+        if status and status != "SUCCESS":
+            err_msg = str(
+                parsed.get("error")
+                or parsed.get("message")
+                or parsed.get("response")
+                or stderr
+                or f"agy usage 返回状态 {status}"
+            ).strip()
+            return {
+                "ok": False,
+                "groups": [],
+                "raw_text": "",
+                "error": redact_secrets(err_msg[:600]),
+            }
+
+        groups: list[dict[str, Any]] = []
+        cmd_obj = parsed.get("command")
+        cmd_data = cmd_obj.get("data") if isinstance(cmd_obj, dict) else None
+        raw_groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+        if isinstance(raw_groups, list):
+            for raw_g in raw_groups:
+                if not isinstance(raw_g, dict):
+                    continue
+                g_name = str(raw_g.get("name") or "").strip() or "模型额度"
+                g_desc = str(raw_g.get("description") or "").strip()
+                models_text = _QUOTA_MODELS_PREFIX_RE.sub("", g_desc).strip() if g_desc else ""
+                norm_buckets: list[dict[str, Any]] = []
+                for raw_b in raw_g.get("buckets") or []:
+                    if not isinstance(raw_b, dict):
+                        continue
+                    frac = _safe_quota_fraction(
+                        raw_b.get("remaining_fraction"),
+                        raw_b.get("remaining_percent")
+                        if raw_b.get("remaining_percent") is not None
+                        else raw_b.get("percent"),
+                    )
+                    if frac is None:
+                        continue
+                    win = str(raw_b.get("window") or "").strip()
+                    b_name = str(raw_b.get("name") or "").strip()
+                    norm_buckets.append(
+                        {
+                            "id": str(raw_b.get("id") or "").strip(),
+                            "name": b_name,
+                            "window": win,
+                            "display_name": _quota_bucket_display_name(win, b_name),
+                            "remaining_fraction": frac,
+                            "remaining_pct": int(round(frac * 100.0)),
+                            "reset_time": str(raw_b.get("reset_time") or "").strip(),
+                            "description": str(raw_b.get("description") or "").strip(),
+                        }
+                    )
+                if norm_buckets:
+                    groups.append(
+                        {
+                            "name": g_name,
+                            "display_name": _quota_group_display_name(g_name),
+                            "description": g_desc,
+                            "models_text": models_text,
+                            "buckets": norm_buckets,
+                        }
+                    )
+
+        raw_resp = str(parsed.get("response") or "").strip()
+        if not groups and raw_resp:
+            groups = _parse_quota_tsv(raw_resp)
+        if groups:
+            return {"ok": True, "groups": groups, "raw_text": redact_secrets(raw_resp), "error": ""}
+        if returncode == 0 and raw_resp:
+            return {"ok": True, "groups": [], "raw_text": redact_secrets(raw_resp), "error": ""}
+
+    if returncode != 0:
+        err_combined = (stderr or "").strip() or (stdout or "").strip() or f"agy usage 退出码 {returncode}"
+        return {
+            "ok": False,
+            "groups": [],
+            "raw_text": "",
+            "error": redact_secrets(err_combined[:600]),
+        }
+
+    tsv_groups = _parse_quota_tsv(stdout)
+    if tsv_groups:
+        return {"ok": True, "groups": tsv_groups, "raw_text": redact_secrets((stdout or "").strip()), "error": ""}
+
+    clean_out = (stdout or "").strip()
+    if clean_out:
+        return {"ok": True, "groups": [], "raw_text": redact_secrets(clean_out), "error": ""}
+
+    return {"ok": False, "groups": [], "raw_text": "", "error": "未获取到账户额度数据，请稍后重试。"}
+
+
+def format_quota_reply_and_card(
+    parsed_usage: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+    read_only: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Format normalized quota data into `(markdown_text, wecom_template_card)`."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    try:
+        time_hhmm = datetime.fromtimestamp(now).strftime("%H:%M")
+    except (OSError, OverflowError, ValueError):
+        time_hhmm = ""
+
+    if not isinstance(parsed_usage, dict) or not parsed_usage.get("ok"):
+        err_raw = str((parsed_usage or {}).get("error") or "查询账户额度失败，请稍后重试。").strip()
+        lines = [f"❌ **查询账户额度剩余失败**\n{err_raw}"]
+        if _QUOTA_AUTH_ERR_RE.search(err_raw):
+            lines.append("\n👉 请在电脑端运行 `agy login` 或登录 Antigravity 客户端后重试。")
+        else:
+            lines.append("\n👉 可点击下方「重试查询」或稍后再发「额度剩余」。")
+        card = build_quota_card(
+            [],
+            queried_at=now,
+            error_msg=err_raw,
+            read_only=read_only,
+        )
+        return ("\n".join(lines), card)
+
+    groups = [g for g in (parsed_usage.get("groups") or []) if isinstance(g, dict)]
+    header_time = f"（查询时间：{time_hhmm}）" if time_hhmm else ""
+    if not groups:
+        raw_txt = str(parsed_usage.get("raw_text") or "").strip() or "（当前未返回具体额度分组数据）"
+        text_out = (
+            f"🔋 **Antigravity 账户额度剩余**{header_time}\n\n"
+            f"{raw_txt}\n\n"
+            "💡 点击下方「刷新额度」可随时重新查询。"
+        )
+        card = build_quota_card([], queried_at=now, read_only=read_only)
+        return (text_out, card)
+
+    lines: list[str] = [f"🔋 **Antigravity 账户额度剩余**{header_time}"]
+    card_groups: list[dict[str, Any]] = []
+    for grp in groups:
+        disp_name = str(grp.get("display_name") or _quota_group_display_name(str(grp.get("name") or ""))).strip()
+        lines.append(f"\n**{disp_name}**")
+        card_buckets: list[dict[str, Any]] = []
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            pct = max(0, min(100, int(b.get("remaining_pct") or 0)))
+            b_disp = str(b.get("display_name") or _quota_bucket_display_name(str(b.get("window") or ""), str(b.get("name") or ""))).strip()
+            reset_short, reset_suffix = _format_quota_reset_info(str(b.get("reset_time") or ""), now)
+            if not reset_suffix and pct >= 100:
+                reset_suffix = "（满额）"
+            icon = _quota_level_icon(pct)
+            bar = _format_quota_bar(pct)
+            lines.append(f"• {b_disp}：{icon} `{bar}` **{pct}%**{reset_suffix}")
+            card_buckets.append(
+                {
+                    "name": str(b.get("name") or b_disp),
+                    "window": str(b.get("window") or ""),
+                    "remaining_pct": pct,
+                    "reset_short": reset_short,
+                }
+            )
+        models_txt = str(grp.get("models_text") or "").strip()
+        if models_txt:
+            lines.append(f"> 包含：{models_txt}")
+        if card_buckets:
+            card_groups.append({"name": str(grp.get("name") or disp_name), "buckets": card_buckets})
+
+    lines.append("\n💡 同组模型共享周额度与 5 小时额度；点击下方卡片可随时刷新。")
+    card = build_quota_card(card_groups, queried_at=now, read_only=read_only)
+    return ("\n".join(lines), card)
 
 
 def _cards_enabled(cfg: dict[str, Any] | None) -> bool:
@@ -813,6 +1195,7 @@ def _is_hash_extended_recognized_cmd(rest: str) -> bool:
     if (
         r_norm in _FAST_PROGRESS_CMDS
         or r_norm in _FAST_STATUS_CMDS
+        or r_norm in _FAST_QUOTA_CMDS
         or r_norm in _FULL_REPLY_CMDS
         or r_norm in _VFILES_CMDS
         or r_norm in _HASH_EXTENDED_RECOGNIZED_CMDS
@@ -1140,6 +1523,25 @@ _TASK_ESCAPE_NAV_CMDS = frozenset({
     "后台任务",
     "查看后台",
     "后台列表",
+    "/quota",
+    "/usage",
+    "quota",
+    "usage",
+    "额度剩余",
+    "剩余额度",
+    "额度",
+    "查额度",
+    "查看额度",
+    "额度查询",
+    "查询额度",
+    "查额度剩余",
+    "查看额度剩余",
+    "模型额度",
+    "配额",
+    "剩余配额",
+    "配额剩余",
+    "查配额",
+    "查看配额",
     "切换对话",
     "换对话",
     "切对话",
@@ -5421,6 +5823,7 @@ class AgyController:
                 "vfiles": ("多选文件", "已点：多选文件"),
                 "pending": ("待我处理", "已点：待我处理"),
                 "bgtasks": ("后台任务", "已点：后台任务"),
+                "quota": ("额度剩余", "已点：额度剩余"),
                 "switch_menu": ("切换对话", "已点：切换对话"),
             }
             return cmd_map.get(val_low, ("", ""))
@@ -7049,7 +7452,7 @@ class AgyController:
                 "• 看板 / 实时进度 / 设置 → 查活跃任务与进度，手机一键调免打扰与模型\n"
                 "• 引用消息 → 精准续聊原对话（引用回复「全文」展开完整回复）\n"
                 "• 语音 / 图片 / 文件 → 直接发语音转文字、传图存电脑，发「发文件 / 挑文件发我 / 选文件」直接挑文件回传或引用\n"
-                "• 未读 / 状态 → 查断线暂存通知与当前状态；直接点下方卡片按钮更快 👇"
+                "• 未读 / 状态 / 额度剩余 → 查断线暂存、当前状态与账户额度；直接点下方卡片按钮更快 👇"
             )
         return (
             "💬 直接像聊天一样说话即可控制电脑上的 Antigravity：\n"
@@ -7057,7 +7460,7 @@ class AgyController:
             "• 看板 / 实时进度 / 设置 → 查全局活跃任务与进度，手机一键调免打扰、模型与开关\n"
             "• 引用消息 → 精准续聊原对话（引用回复「全文」可展开精简前的完整回复）\n"
             "• 语音 / 图片 / 文件 → 发语音自动转文字、传图暂存或直存，发「发文件 / 挑文件发我 / 选文件」直接挑文件回传或引用\n"
-            "• 未读 / 状态 / 停 → 查断线暂存与当前状态、中止后台任务；直接点下方卡片按钮更快 👇"
+            "• 未读 / 状态 / 额度剩余 / 停 → 查断线暂存、状态与额度、中止后台任务；直接点下方卡片按钮更快 👇"
         )
 
     def _format_slots_summary(self) -> str:
@@ -9003,6 +9406,77 @@ class AgyController:
         )
         return text_out, status_card
 
+    def fetch_quota_usage(self, *, timeout_sec: int = QUOTA_CMD_TIMEOUT_SEC) -> dict[str, Any]:
+        """Query Antigravity account quota via `agy usage --json` without disturbing active CLI tasks."""
+        try:
+            eff_timeout = max(5, int(timeout_sec))
+        except (TypeError, ValueError):
+            eff_timeout = QUOTA_CMD_TIMEOUT_SEC
+        env = dict(os.environ)
+        env["AGY_IM_SILENT_HOOK"] = "1"
+        try:
+            proc = subprocess.run(
+                [self._agy_exe, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=eff_timeout,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError:
+            return {
+                "ok": False,
+                "groups": [],
+                "raw_text": "",
+                "error": f"未找到 Antigravity CLI（{self._agy_exe}），请确认本机已安装 agy。",
+            }
+        except subprocess.TimeoutExpired:
+            self._log(f"查询账户额度超时（>{eff_timeout}s）")
+            return {
+                "ok": False,
+                "groups": [],
+                "raw_text": "",
+                "error": f"查询账户额度超时（超过 {eff_timeout} 秒），请稍后重试或检查本机网络连接。",
+            }
+        except Exception as exc:
+            self._log(f"查询账户额度异常: {exc}")
+            return {
+                "ok": False,
+                "groups": [],
+                "raw_text": "",
+                "error": redact_secrets(f"调用 agy usage 异常：{exc}"),
+            }
+
+        return parse_agy_usage_output(
+            proc.stdout or "",
+            stderr=proc.stderr or "",
+            returncode=proc.returncode,
+        )
+
+    def _build_quota_text_and_card(
+        self,
+        cfg: dict[str, Any],
+        *,
+        send_ack: Callable[[str], None] | None = None,
+        now_ts: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Run account quota query and return `(markdown_reply, optional_quota_card)`."""
+        if callable(send_ack):
+            try:
+                send_ack("⏳ 正在查询账户额度剩余...")
+            except Exception:
+                pass
+        parsed = self.fetch_quota_usage()
+        text_out, card = format_quota_reply_and_card(
+            parsed,
+            now_ts=now_ts,
+            read_only=not bool(cfg.get("remote_control_enabled", True)),
+        )
+        return text_out, (card if _cards_enabled(cfg) else None)
+
     def _collect_running_tasks_for_scope(
         self,
         cfg: dict[str, Any],
@@ -9701,8 +10175,9 @@ class AgyController:
         sender_userid: str = "",
         bot_id: str = "",
         chattype: str = "",
+        send_ack: Callable[[str], None] | None = None,
     ) -> tuple[bool, list[str], dict[str, Any] | None, bool]:
-        """Handle read-only status/pending/bgtasks/push-mode queries and CLI stop commands without chat lock.
+        """Handle read-only status/quota/pending/bgtasks/push-mode queries and CLI stop commands without chat lock.
 
         Returns `(handled, replies, reply_card, card_only)` directly without mutating shared per-chat card
         or replay slots so an in-flight long task on the same chat cannot be interfered with.
@@ -9712,6 +10187,7 @@ class AgyController:
             return (False, [], None, False)
         norm = text.lower().strip(_STRIP_PUNCT_CHARS)
         is_status_cmd = norm in _FAST_STATUS_CMDS
+        is_quota_cmd = norm in _FAST_QUOTA_CMDS
         is_running_cmd = norm in _FAST_RUNNING_CMDS
         is_dashboard_cmd = norm in _FAST_DASHBOARD_CMDS
         is_progress_cmd = norm in _FAST_PROGRESS_CMDS
@@ -9726,6 +10202,7 @@ class AgyController:
         prog_target_match = _PROGRESS_TARGET_RE.match(text.strip(_STRIP_PUNCT_CHARS))
         if not (
             is_status_cmd
+            or is_quota_cmd
             or is_running_cmd
             or is_dashboard_cmd
             or is_progress_cmd
@@ -9744,6 +10221,7 @@ class AgyController:
                     ext_fast_rest_norm = ext_fast_rest.lower().strip(_STRIP_PUNCT_CHARS)
                     if (
                         ext_fast_rest_norm in _FAST_PROGRESS_CMDS
+                        or ext_fast_rest_norm in _FAST_QUOTA_CMDS
                         or ext_fast_rest.lower() == "/peek_detail"
                         or parse_mobile_push_mode_command(ext_fast_rest) is not None
                     ):
@@ -9751,7 +10229,9 @@ class AgyController:
             if m_fast_hash:
                 rest_raw = m_fast_hash.group(2).strip()
                 rest_norm = rest_raw.lower().strip(_STRIP_PUNCT_CHARS)
-                if rest_norm in _FAST_PROGRESS_CMDS:
+                if rest_norm in _FAST_QUOTA_CMDS:
+                    is_quota_cmd = True
+                elif rest_norm in _FAST_PROGRESS_CMDS:
                     hash_progress_pref = m_fast_hash.group(1)
                 elif rest_raw.lower() == "/peek_detail":
                     hash_peek_pref = m_fast_hash.group(1)
@@ -9762,6 +10242,7 @@ class AgyController:
                         hash_pm_parsed = cand_hpm
         if not (
             is_status_cmd
+            or is_quota_cmd
             or is_running_cmd
             or is_dashboard_cmd
             or is_progress_cmd
@@ -9781,6 +10262,10 @@ class AgyController:
         raw_chat_key = (source_chatid or sender_userid or "").strip()
         chat_key = make_bot_chat_key(raw_chat_key, bot_id, cfg)
         ukey = self._user_state_key(chat_key, sender_userid)
+
+        if is_quota_cmd:
+            q_text, q_card = self._build_quota_text_and_card(cfg, send_ack=send_ack)
+            return (True, [q_text], q_card, False)
 
         if is_pending_cmd:
             pend_text, pend_card = self._build_pending_actions_text_and_card(
@@ -11095,20 +11580,23 @@ class AgyController:
                         text = ext_rest
         if m_early_hash:
             early_pref, early_rest = m_early_hash.group(1), m_early_hash.group(2).strip()
-            chosen_early = self._resolve_conv_by_prefix(early_pref)
-            if chosen_early:
-                if bound_bot and bound_proj and not self._is_in_bound_project(
-                    bound_proj,
-                    project_id=str(chosen_early.get("project_id") or ""),
-                    workspace_path=str(chosen_early.get("workspace_path") or ""),
-                    project_name=str(chosen_early.get("project_name") or ""),
-                    conv_id=str(chosen_early.get("id") or ""),
-                ):
-                    return [self._cross_project_block_reply(bound_bot, bound_proj, f"会话 #{early_pref}")]
-                quoted_target = chosen_early
+            if early_rest.lower().strip(_STRIP_PUNCT_CHARS) in _FAST_QUOTA_CMDS:
                 text = early_rest
-            elif early_hash_strict:
-                return [f"❌ 未找到被引用的会话 #{early_pref}，发「项目」或「列表」查看现有对话吧。"]
+            else:
+                chosen_early = self._resolve_conv_by_prefix(early_pref)
+                if chosen_early:
+                    if bound_bot and bound_proj and not self._is_in_bound_project(
+                        bound_proj,
+                        project_id=str(chosen_early.get("project_id") or ""),
+                        workspace_path=str(chosen_early.get("workspace_path") or ""),
+                        project_name=str(chosen_early.get("project_name") or ""),
+                        conv_id=str(chosen_early.get("id") or ""),
+                    ):
+                        return [self._cross_project_block_reply(bound_bot, bound_proj, f"会话 #{early_pref}")]
+                    quoted_target = chosen_early
+                    text = early_rest
+                elif early_hash_strict:
+                    return [f"❌ 未找到被引用的会话 #{early_pref}，发「项目」或「列表」查看现有对话吧。"]
         elif quoted_target is None:
             m_early_br = _BRACKET_SLOT_RE.match(text)
             if m_early_br:
@@ -11220,6 +11708,11 @@ class AgyController:
                     raw_chat_key=raw_chat_key,
                 )
             ]
+
+        if norm in _FAST_QUOTA_CMDS:
+            q_text, q_card = self._build_quota_text_and_card(scoped_cfg, send_ack=send_ack)
+            self._set_reply_card(chat_key, q_card)
+            return [q_text]
 
         if norm in _FAST_PENDING_CMDS:
             pend_text, pend_card = self._build_pending_actions_text_and_card(

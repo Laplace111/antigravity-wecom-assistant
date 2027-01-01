@@ -2765,6 +2765,119 @@ def build_status_action_card(
     )
 
 
+def _short_quota_group_tag(group_name: str) -> str:
+    low = str(group_name or "").strip().lower()
+    if "gemini" in low:
+        return "Gem"
+    if "claude" in low or "gpt" in low or "3p" in low or "third" in low:
+        return "C/G"
+    clean = re.sub(r"\s+", "", str(group_name or "").strip())
+    return clean[:3] or "模型"
+
+
+def _short_quota_window_tag(window: str, bucket_name: str = "") -> str:
+    w = str(window or "").strip().lower()
+    bn = str(bucket_name or "").strip().lower()
+    if w in ("weekly", "week", "7d") or "week" in bn or "周" in bn:
+        return "周"
+    if w in ("5h", "5hour", "5-hour", "five_hour") or "5h" in bn or "five hour" in bn or "5小时" in bn or "5 小时" in bn:
+        return "5h"
+    if w in ("daily", "day", "24h", "1d") or "day" in bn or "daily" in bn or "日" in bn:
+        return "日"
+    if w:
+        return w[:2]
+    return "额"
+
+
+def build_quota_card(
+    groups: list[dict[str, Any]] | None = None,
+    *,
+    queried_at: float | None = None,
+    error_msg: str = "",
+    read_only: bool = False,
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Build an interactive WeCom `button_interaction` card displaying Antigravity quota remaining."""
+    clean_err = clamp_text(str(error_msg or "").strip(), MAX_SUB_TITLE_CHARS)
+    group_list = [g for g in (groups or []) if isinstance(g, dict)]
+    hitems: list[tuple[str, str]] = []
+    desc_parts: list[str] = []
+
+    flat_buckets: list[tuple[str, dict[str, Any]]] = []
+    for g in group_list:
+        g_name = str(g.get("name") or "模型组").strip()
+        g_tag = _short_quota_group_tag(g_name)
+        g_buckets = [b for b in (g.get("buckets") or []) if isinstance(b, dict)]
+        g_chips: list[str] = []
+        for b in g_buckets:
+            flat_buckets.append((g_tag, b))
+            w_tag = _short_quota_window_tag(str(b.get("window") or ""), str(b.get("name") or ""))
+            pct = max(0, min(100, _safe_nonneg_int(b.get("remaining_pct"), 0)))
+            g_chips.append(f"{w_tag}{pct}%")
+        if g_chips:
+            desc_parts.append(f"{g_tag} {'/'.join(g_chips[:2])}")
+
+    if not clean_err and flat_buckets:
+        if len(flat_buckets) <= MAX_HITEMS - 1:
+            for g_tag, b in flat_buckets:
+                w_tag = _short_quota_window_tag(str(b.get("window") or ""), str(b.get("name") or ""))
+                pct = max(0, min(100, _safe_nonneg_int(b.get("remaining_pct"), 0)))
+                reset_short = str(b.get("reset_short") or "").strip()
+                if reset_short:
+                    val_str = f"{pct}% · {reset_short}重置"
+                elif pct >= 100:
+                    val_str = f"{pct}% · 满额"
+                else:
+                    val_str = f"{pct}%"
+                hitems.append((clamp_text(f"{g_tag}{w_tag}", MAX_HITEM_KEY_CHARS), val_str))
+        else:
+            for g in group_list[: MAX_HITEMS - 1]:
+                g_name = str(g.get("name") or "模型组").strip()
+                g_tag = _short_quota_group_tag(g_name)
+                g_buckets = [b for b in (g.get("buckets") or []) if isinstance(b, dict)]
+                parts_val: list[str] = []
+                for b in g_buckets[:3]:
+                    w_tag = _short_quota_window_tag(str(b.get("window") or ""), str(b.get("name") or ""))
+                    pct = max(0, min(100, _safe_nonneg_int(b.get("remaining_pct"), 0)))
+                    parts_val.append(f"{w_tag} {pct}%")
+                if parts_val:
+                    hitems.append((clamp_text(f"{g_tag}模型", MAX_HITEM_KEY_CHARS), " · ".join(parts_val)))
+
+    q_time = _format_hhmmss(queried_at if queried_at is not None else time.time())
+    if q_time and len(hitems) < MAX_HITEMS:
+        hitems.append(("查询时间", q_time))
+
+    if clean_err:
+        title = "⚠️ 账户额度查询失败"
+        desc = "获取额度信息失败，可点击下方按钮重试"
+        sub_title = clean_err
+    else:
+        title = "🔋 账户额度剩余"
+        desc = clamp_text(" · ".join(desc_parts), MAX_DESC_CHARS) if desc_parts else "已获取最新账户额度信息"
+        if read_only:
+            sub_title = "远控已暂停（只读模式仍可查询与刷新额度）；同组模型共享周额度与 5 小时额度"
+        else:
+            sub_title = "同组模型共享周额度与 5 小时额度，点击「刷新额度」可随时重新查询"
+
+    buttons: list[dict[str, Any]] = [
+        {"text": "重试查询" if clean_err else "刷新额度", "style": 1, "key": encode_card_action("cmd", "quota")},
+        {"text": "当前状态", "style": 2, "key": encode_card_action("cmd", "status")},
+        {"text": "活跃看板", "style": 2, "key": encode_card_action("cmd", "dashboard")},
+        {"text": "设置中心", "style": 2, "key": encode_card_action("cmd", "settings")},
+    ]
+
+    return _build_button_card(
+        title=title,
+        desc=desc,
+        sub_title=sub_title,
+        horizontal_items=hitems,
+        buttons=buttons,
+        task_id=task_id,
+        task_prefix="quota",
+        source={"desc": "Antigravity 额度", "desc_color": 0},
+    )
+
+
 def build_running_tasks_card(
     tasks: list[dict[str, Any]],
     *,
@@ -3840,6 +3953,7 @@ def should_lock_card_after_action(
                 ("cmd", "settings"),
                 ("cmd", "pending"),
                 ("cmd", "bgtasks"),
+                ("cmd", "quota"),
             )
             or act in ("conv_prog", "pending_page", "bgtasks_page", "conv_peek", "task_detail")
             or (act == "cfg" and val.startswith("view:"))
