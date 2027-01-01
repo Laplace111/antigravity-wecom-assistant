@@ -1,0 +1,42 @@
+# Runtime data, credentials, tokens, and logs (NEVER commit!)
+data/
+
+# Corrupted state & backup files
+*.corrupt.*
+*.bak
+*.orig
+
+# Python caches, virtualenvs, test & lint artifacts
+__pycache__/
+*.py[cod]
+*.tmp
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Build & packaging outputs
+dist/
+build/
+*.egg-info/
+*.exe
+*.spec
+!Antigravity推送助手.spec
+
+# IDE & editor settings
+.vscode/
+.idea/
+
+# OS metadata, local secrets, logs & Windows shortcuts
+Thumbs.db
+.DS_Store
+*.lnk
+*.log
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
